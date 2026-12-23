@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- "Disable Native Login" now blocks normal account passwords over XML-RPC and any other API login. Only application passwords are let through. Regression in 1.4.0-beta (#102)
+- Blocked logins get the same error whether or not the password was correct (#102)
+- Subjects and email addresses must match exactly (email: apart from ASCII case) before a login resolves to an existing account. Database collations also ignored case, accents and trailing spaces (#103)
+- `email_verified` only counts for the email address it was issued with, so the ID token can no longer vouch for a different address from the UserInfo response (#104)
+- UserInfo responses without a `sub` claim are rejected, per OIDC Core §5.3.2 (#104)
+- An account already linked to one identity is no longer relinked to another with the same email (#104)
+- Token encryption key now comes from `AUTH_KEY` and `AUTH_SALT` in `wp-config.php`. It previously came from a key WordPress stores in the database (#105)
+
+### Upgrade notes
+- Tokens stored by earlier versions can no longer be read. With automatic token refresh enabled, users sign in again once their current access token expires.
+- Old tokens stay in the database until each user's next login. To remove them now, delete the `wp_usermeta` rows whose `meta_value` starts with `enc:v2:`.
+- If you change identity provider, or your provider issues new `sub` values, existing links must be reset first. See "Changing Identity Provider" in the README.
+
 ## [1.4.0] - 2026-10-10
 
 Stable release of 1.4.0. No code changes since 1.4.0-beta; see the 1.4.0-beta notes below for the full list of changes since 1.3.1.
