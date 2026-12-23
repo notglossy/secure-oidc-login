@@ -620,32 +620,58 @@ class OIDCClientTest extends OIDCTestCase
     }
 
     /**
-     * Test refresh_token returns error on HTTP failure.
+     * @dataProvider refreshTokenFailureProvider
      */
-    public function testRefreshTokenReturnsErrorOnHttpFailure(): void
-    {
-        Functions\when('wp_safe_remote_post')->justReturn(new WP_Error('http_error', 'Connection failed'));
+    public function testRefreshTokenClassifiesFailuresWithoutDisclosingSecrets(
+        ?int $status,
+        string $body,
+        string $expectedCode,
+        string|array $contentType = 'application/json'
+    ): void {
+        $response = $status === null
+            ? new WP_Error('http_request_failed', $body)
+            : ['body' => $body, 'response' => ['code' => $status]];
+        Functions\when('wp_safe_remote_post')->justReturn($response);
         Functions\when('is_wp_error')->alias(fn($thing) => $thing instanceof WP_Error);
+        Functions\when('wp_remote_retrieve_header')->justReturn($contentType);
 
-        $result = $this->client->refresh_token('refresh-token');
+        $logFile = tempnam(sys_get_temp_dir(), 'oidc-refresh-');
+        $previousLog = ini_set('error_log', $logFile);
+        try {
+            $result = $this->client->refresh_token('private-refresh-value');
 
-        $this->assertInstanceOf(WP_Error::class, $result);
+            $this->assertInstanceOf(WP_Error::class, $result);
+            $this->assertSame($expectedCode, $result->get_error_code());
+            $this->assertStringNotContainsString('private-refresh-value', $result->get_error_message());
+            $this->assertStringNotContainsString('private-refresh-value', file_get_contents($logFile));
+        } finally {
+            ini_set('error_log', $previousLog);
+            unlink($logFile);
+        }
     }
 
-    /**
-     * Test refresh_token returns error on 400 response.
-     */
-    public function testRefreshTokenReturnsErrorOn400Response(): void
+    public static function refreshTokenFailureProvider(): array
     {
-        Functions\when('wp_safe_remote_post')->justReturn([
-            'body' => json_encode(['error' => 'invalid_grant', 'error_description' => 'Refresh token expired']),
-            'response' => ['code' => 400]
-        ]);
-        Functions\when('wp_remote_retrieve_response_code')->justReturn(400);
+        $rejected = '{"error":"invalid_grant","error_description":"private-refresh-value"}';
 
-        $result = $this->client->refresh_token('expired-refresh-token');
-
-        $this->assertInstanceOf(WP_Error::class, $result);
+        return [
+            'expired refresh token' => [400, $rejected, 'invalid_grant'],
+            'JSON with charset' => [400, $rejected, 'invalid_grant', ['Application/JSON; charset=UTF-8']],
+            'connection failure' => [null, 'Connection failed: private-refresh-value', 'oidc_error'],
+            'timeout' => [null, 'Timed out: invalid_grant private-refresh-value', 'oidc_error'],
+            'internal server error' => [500, $rejected, 'oidc_error'],
+            'service unavailable' => [503, $rejected, 'oidc_error'],
+            'gateway timeout' => [504, $rejected, 'oidc_error'],
+            'rate limited' => [429, $rejected, 'oidc_error'],
+            'client authentication failed' => [401, '{"error":"invalid_client"}', 'oidc_error'],
+            'description is not a code' => [400, '{"error":"private-refresh-value","error_description":"invalid_grant"}', 'oidc_error'],
+            'malformed JSON' => [400, '{"error":"invalid_grant"', 'oidc_error'],
+            'malformed code' => [400, '{"error":["invalid_grant"]}', 'oidc_error'],
+            'unexpected content type' => [400, $rejected, 'oidc_error', 'text/html; private-refresh-value'],
+            'invalid success body' => [200, $rejected, 'oidc_error'],
+            'sensitive token type' => [200, '{"access_token":"access","token_type":"private-refresh-value"}', 'oidc_error'],
+            'malformed token type' => [200, '{"access_token":"access","token_type":["Bearer"]}', 'oidc_error'],
+        ];
     }
 
     /**

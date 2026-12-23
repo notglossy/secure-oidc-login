@@ -1338,48 +1338,44 @@ class OIDC_Client {
 		if ( is_wp_error( $response ) ) {
 			return $this->handle_error(
 				'token_refresh',
-				'Failed to connect to token endpoint: ' . $response->get_error_message(),
+				'Failed to connect to token endpoint.',
 				__( 'Session refresh failed. Please log in again.', 'secure-oidc-login' )
 			);
 		}
 
-		$status_code  = (int) wp_remote_retrieve_response_code( $response );
-		$body         = wp_remote_retrieve_body( $response );
+		$status_code = (int) wp_remote_retrieve_response_code( $response );
+		// Only the RFC 6749 section 5.2 error status can establish grant rejection.
+		// Never interpret a provider outage or a proxy error body as revocation.
+		if ( 200 !== $status_code && 400 !== $status_code ) {
+			return $this->handle_error(
+				'token_refresh',
+				'Token refresh failed with status ' . $status_code,
+				__( 'Session refresh failed. Please log in again.', 'secure-oidc-login' )
+			);
+		}
+
 		$content_type = wp_remote_retrieve_header( $response, 'content-type' );
 		if ( is_array( $content_type ) ) {
 			$content_type = $content_type[0] ?? '';
 		}
-		// Ensure content_type is a string for stripos() in PHP 8+
-		$content_type = (string) $content_type;
-
-		// If we didnt recieve a valid JSON response, return an error.
-		if ( stripos( $content_type, 'application/json' ) === false ) {
+		$media_type = trim( explode( ';', (string) $content_type, 2 )[0] );
+		if ( 0 !== strcasecmp( $media_type, 'application/json' ) ) {
 			return $this->handle_error(
 				'token_refresh',
-				sprintf(
-					'Token refresh returned unexpected Content-Type "%s". Body: %s',
-					sanitize_text_field( $content_type ),
-					substr( wp_strip_all_tags( $body ), 0, 200 )
-				),
+				'Token refresh returned unexpected Content-Type.',
 				__( 'Session refresh failed. Unexpected response from identity provider.', 'secure-oidc-login' )
 			);
 		}
 
-		// Decode response early — error responses also contain JSON with diagnostic fields (RFC 6749 Section 5.2).
-		$tokens = json_decode( $body, true );
+		$tokens = json_decode( wp_remote_retrieve_body( $response ), true );
+		if ( 400 === $status_code ) {
+			if ( 'invalid_grant' === ( $tokens['error'] ?? null ) ) {
+				return new WP_Error( 'invalid_grant', __( 'Session refresh failed. Please log in again.', 'secure-oidc-login' ) );
+			}
 
-		// If we didnt recieve OK from the server return an error.
-		if ( 200 !== $status_code ) {
-			// Log detailed IdP error but show generic message to users
-			$detailed_error = sprintf(
-				'Token refresh failed with status %d. IdP error: %s - %s',
-				$status_code,
-				isset( $tokens['error'] ) ? $tokens['error'] : 'unknown',
-				isset( $tokens['error_description'] ) ? $tokens['error_description'] : 'no description'
-			);
 			return $this->handle_error(
 				'token_refresh',
-				$detailed_error,
+				'Token refresh failed with status 400.',
 				__( 'Session refresh failed. Please log in again.', 'secure-oidc-login' )
 			);
 		}
@@ -1395,15 +1391,8 @@ class OIDC_Client {
 			return new WP_Error( 'oidc_error', __( 'Missing required token_type in token response.', 'secure-oidc-login' ) );
 		}
 
-		if ( strcasecmp( $tokens['token_type'], 'Bearer' ) !== 0 ) {
-			return new WP_Error(
-				'oidc_error',
-				sprintf(
-					/* translators: %s: token type returned by IdP */
-					__( 'Unsupported token type: %s. Only Bearer tokens are supported.', 'secure-oidc-login' ),
-					$tokens['token_type']
-				)
-			);
+		if ( ! is_string( $tokens['token_type'] ) || strcasecmp( $tokens['token_type'], 'Bearer' ) !== 0 ) {
+			return new WP_Error( 'oidc_error', __( 'Unsupported token type. Only Bearer tokens are supported.', 'secure-oidc-login' ) );
 		}
 
 		return $tokens;

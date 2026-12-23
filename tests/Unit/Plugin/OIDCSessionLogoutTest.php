@@ -1,0 +1,187 @@
+<?php
+/**
+ * Session and shared-token lifecycle tests.
+ *
+ * @package SecureOIDCLogin\Tests\Unit\Plugin
+ */
+
+declare(strict_types=1);
+
+namespace SecureOIDCLogin\Tests\Unit\Plugin;
+
+use Brain\Monkey\Functions;
+use Mockery;
+use OIDC_Client;
+use OIDC_Token_Manager;
+use OIDC_Token_Refresh;
+use ReflectionClass;
+use RuntimeException;
+use Secure_OIDC_Login;
+use SecureOIDCLogin\Tests\OIDCTestCase;
+use WP_Error;
+use WP_Session_Tokens;
+
+/**
+ * @covers Secure_OIDC_Login::handle_logout
+ * @covers Secure_OIDC_Login::maybe_refresh_tokens
+ */
+class OIDCSessionLogoutTest extends OIDCTestCase
+{
+    private Secure_OIDC_Login $plugin;
+    private OIDC_Token_Manager $manager;
+    private OIDC_Client&Mockery\MockInterface $client;
+    private array $meta = [];
+    private array $environment = [];
+    private mixed $previousDatabase;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        WP_Session_Tokens::reset();
+        $this->previousDatabase = $GLOBALS['wpdb'] ?? null;
+        $GLOBALS['wpdb'] = new \wpdb();
+        foreach (['ENABLE_AUTO_TOKEN_REFRESH', 'ENABLE_SINGLE_LOGOUT', 'END_SESSION_ENDPOINT', 'CLIENT_ID'] as $key) {
+            $name = 'SECURE_OIDC_' . $key;
+            $this->environment[$name] = getenv($name);
+            putenv($name);
+        }
+
+        Functions\when('get_option')->justReturn(['enable_auto_token_refresh' => true]);
+        Functions\when('is_user_logged_in')->justReturn(true);
+        Functions\when('get_current_user_id')->justReturn(42);
+        Functions\when('wp_salt')->justReturn('test-salt-value-for-unit-testing');
+        Functions\when('get_user_meta')->alias(fn($id, $key) => $this->meta[$id][$key] ?? '');
+        Functions\when('update_user_meta')->alias(function ($id, $key, $value) {
+            $this->meta[$id][$key] = $value;
+            return true;
+        });
+        Functions\when('delete_user_meta')->alias(function ($id, $key) {
+            unset($this->meta[$id][$key]);
+            return true;
+        });
+
+        $this->manager = new OIDC_Token_Manager();
+        $this->client = Mockery::mock(OIDC_Client::class);
+        $reflection = new ReflectionClass(Secure_OIDC_Login::class);
+        $this->plugin = $reflection->newInstanceWithoutConstructor();
+        $reflection->getProperty('token_manager')->setValue($this->plugin, $this->manager);
+        $reflection->getProperty('token_refresh')->setValue(
+            $this->plugin,
+            new OIDC_Token_Refresh($this->client, $this->manager)
+        );
+        $this->assertTrue($this->manager->store_tokens(42, ['expires_in' => -60] + $this->getSampleTokenResponse()));
+    }
+
+    protected function tearDown(): void
+    {
+        foreach ($this->environment as $name => $value) {
+            putenv(false === $value ? $name : $name . '=' . $value);
+        }
+        if (null === $this->previousDatabase) {
+            unset($GLOBALS['wpdb']);
+        } else {
+            $GLOBALS['wpdb'] = $this->previousDatabase;
+        }
+        WP_Session_Tokens::reset();
+        parent::tearDown();
+    }
+
+    public function testRemainingBrowserCanRefreshAfterOrdinaryLogout(): void
+    {
+        // Core already removed browser one before invoking the logout hook.
+        WP_Session_Tokens::$sessions[42] = [['expiration' => time() + 3600]];
+        $before = $this->meta[42];
+        $this->plugin->handle_logout(42);
+        $this->assertSame($before, $this->meta[42]);
+
+        $this->client->shouldReceive('refresh_token')->once()->with('refresh_token_value')->andReturn([
+            'access_token' => 'new-access',
+            'refresh_token' => 'new-refresh',
+        ]);
+        $this->plugin->maybe_refresh_tokens();
+        $this->assertSame('new-access', $this->manager->get_access_token(42));
+        $this->assertSame('new-refresh', $this->manager->get_refresh_token(42));
+        $this->assertCount(1, WP_Session_Tokens::$sessions[42]);
+    }
+
+    public function testLastOrdinaryLogoutClearsSharedTokensEvenWhenAnotherUserIsOnline(): void
+    {
+        WP_Session_Tokens::$sessions[7] = [['expiration' => time() + 3600]];
+        $this->plugin->handle_logout(42);
+        $this->assertSame([], $this->meta[42]);
+        $this->assertCount(1, WP_Session_Tokens::$sessions[7]);
+    }
+
+    /** @dataProvider remainingSessions */
+    public function testSingleLogoutSendsHintRegardlessOfRemainingSessions(bool $remaining): void
+    {
+        if ($remaining) {
+            WP_Session_Tokens::$sessions[42] = [['expiration' => time() + 3600]];
+        }
+        $before = $this->meta[42];
+        Functions\when('get_option')->justReturn([
+            'enable_single_logout' => true,
+            'end_session_endpoint' => 'https://idp.example.com/logout',
+            'client_id' => 'test-client',
+        ]);
+        Functions\when('home_url')->justReturn('https://site.example.com/');
+        $redirect = new RuntimeException('Redirect intercepted');
+        Functions\when('wp_redirect')->alias(function ($url) use ($redirect) {
+            $this->assertStringStartsWith('https://idp.example.com/logout?', $url);
+            parse_str(parse_url($url, PHP_URL_QUERY), $params);
+            $this->assertSame($this->getSampleTokenResponse()['id_token'], $params['id_token_hint']);
+            $this->assertSame('https://site.example.com/', $params['post_logout_redirect_uri']);
+            $this->assertSame('test-client', $params['client_id']);
+            throw $redirect;
+        });
+
+        try {
+            $this->plugin->handle_logout(42);
+            $this->fail('Missing IdP logout redirect');
+        } catch (RuntimeException $exception) {
+            $this->assertSame($redirect, $exception);
+        }
+        $this->assertSame($remaining ? $before : [], $this->meta[42]);
+    }
+
+    public static function remainingSessions(): array
+    {
+        return ['last browser' => [false], 'another browser' => [true]];
+    }
+
+    public function testTemporaryRefreshFailureKeepsCurrentBrowserAndTokens(): void
+    {
+        WP_Session_Tokens::$sessions[42] = [['expiration' => time() + 3600]];
+        $before = $this->meta[42];
+        $this->client->shouldReceive('refresh_token')->once()->andReturn(new WP_Error('http_request_failed', 'Timeout'));
+        Functions\expect('wp_logout')->never();
+        Functions\expect('wp_safe_redirect')->never();
+
+        $this->plugin->maybe_refresh_tokens();
+
+        $this->assertSame($before, $this->meta[42]);
+        $this->assertCount(1, WP_Session_Tokens::$sessions[42]);
+    }
+
+    public function testRevokedSessionsLogOutCurrentBrowserBeforeLoginRedirect(): void
+    {
+        WP_Session_Tokens::$sessions[42] = [['expiration' => time() + 3600], ['expiration' => time() + 7200]];
+        $this->client->shouldReceive('refresh_token')->once()->andReturn(new WP_Error('invalid_grant', 'Revoked'));
+        $loggedOut = false;
+        Functions\when('wp_logout')->alias(function () use (&$loggedOut) {
+            $this->assertSame([], WP_Session_Tokens::get_instance(42)->get_all());
+            $this->assertSame([], $this->meta[42]);
+            $loggedOut = true;
+        });
+        Functions\when('wp_login_url')->justReturn('https://site.example.com/wp-login.php');
+        Functions\when('wp_safe_redirect')->alias(function ($url) use (&$loggedOut) {
+            $this->assertTrue($loggedOut);
+            $this->assertSame('https://site.example.com/wp-login.php', $url);
+            throw new RuntimeException('Login redirect intercepted');
+        });
+
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessage('Login redirect intercepted');
+        $this->plugin->maybe_refresh_tokens();
+    }
+}

@@ -17,9 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Environment overrides now take effect at runtime for every displayed setting except Default Role and Refresh Buffer, including Disable Native Login and Require Verified Email. Overridden non-credential database settings remain preserved on save; environment-controlled client credentials are cleared from storage.
 - Login starts are limited only until the fixed window ends, without an extra lockout. Callbacks count only after state and browser cookie validation, including attempts with bad authorization codes. Invalid back-channel logout requests no longer block valid logouts from the same IP.
 - Trusted proxy mode now reads one configured header and counts `X-Forwarded-For` addresses from the right. Invalid header names or proxy counts trigger a log warning when the plugin falls back to the direct connection address.
+- Automatic refresh now clears shared tokens and signs the account out of all WordPress sessions, including password sessions, when the IdP returns `invalid_grant`. Temporary outages allow retries for up to one hour after access token expiry before sign-out.
 
 ### Fixed
 - An unknown `kid` or invalid signature now triggers one verification retry with fresh keys when the cooldown allows. All JWKS fetches share a site-wide 60-second cooldown, including requests with an empty cache and failed fetches. Cached keys remain usable during the cooldown.
+- Signing out of one browser keeps shared tokens while other WordPress sessions remain, so those sessions still get refresh checks. Single Logout still sends the available `id_token_hint`.
 
 ### Upgrade notes
 - Before upgrading, check that your provider includes a matching `kid` in ID tokens and, if enabled, back-channel logout tokens. If it is missing, configure the provider to include it or contact your provider before upgrading. Verify another way to sign in as an administrator. See [JWKS Caching and Key Rotation](README.md#jwks-caching-and-key-rotation).

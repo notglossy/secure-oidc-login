@@ -65,9 +65,8 @@ class OIDC_Token_Refresh {
 	/**
 	 * Option-name prefix for the per-user refresh lock.
 	 *
-	 * Stored as a non-autoloaded option (not a transient) because add_option()
-	 * maps to INSERT IGNORE on the option_name unique key, giving an atomic
-	 * acquire across concurrent requests. Cleaned up on plugin deactivation.
+	 * Non-autoloaded rows hold acquisition times, including locks written
+	 * by earlier versions. Only the database arbitrates ownership.
 	 *
 	 * @var string
 	 */
@@ -154,8 +153,8 @@ class OIDC_Token_Refresh {
 	 * client - whenever the access token is still valid, i.e. merely inside
 	 * the refresh buffer. No user request then waits on the IdP. Only a token
 	 * that has fully expired is refreshed synchronously: the stored token is
-	 * no longer usable for this request, and on failure the caller enforces
-	 * logout - neither can wait for shutdown.
+	 * no longer usable for this request, and revocation must take effect
+	 * before the request proceeds.
 	 *
 	 * @since 1.4.0
 	 *
@@ -215,10 +214,8 @@ class OIDC_Token_Refresh {
 	 * (other SAPIs keep the connection open, but the page content has
 	 * already been generated and sent). Then re-runs the full
 	 * maybe_refresh() checks: a concurrent request may already have
-	 * refreshed the token, in which case this no-ops. Failures are logged
-	 * by the refresh path; the token was still valid when the refresh was
-	 * deferred, so later requests retry via the buffer window and the
-	 * per-user lock TTL throttles retries against a struggling IdP.
+	 * refreshed the token, in which case this no-ops. The same session
+	 * revocation and retry policy applies even after the response is sent.
 	 *
 	 * @since 1.4.0
 	 *
@@ -252,11 +249,58 @@ class OIDC_Token_Refresh {
 		// asset requests) would otherwise race: one request replays the old refresh
 		// token after another has rotated it, which rotation-enforcing IdPs treat as
 		// token reuse and may revoke the whole token family, logging the user out.
-		if ( ! $this->acquire_refresh_lock( $user_id ) ) {
-			// Another request is refreshing (or recently failed); treat as success so
-			// the current request proceeds with the still-valid stored token.
-			return true;
+		$acquired_at = $this->acquire_refresh_lock( $user_id );
+		if ( null === $acquired_at ) {
+			// A recent failure can straddle the deadline. Never extend grace
+			// until the next retry just because the lock is still held.
+			return $this->enforce_session_limit( $user_id, true );
 		}
+
+		$result = $this->refresh_locked( $user_id );
+		if ( is_wp_error( $result ) ) {
+			// Keep the lock to throttle retries against a struggling IdP.
+			return $this->enforce_session_limit( $user_id, $result );
+		}
+
+		$this->release_refresh_lock( $user_id, $acquired_at );
+		$this->log_refresh_success( $user_id );
+		return true;
+	}
+
+	/**
+	 * Enforce revocation even at shutdown, without relying on wp_logout().
+	 *
+	 * @param int           $user_id The WordPress user ID.
+	 * @param true|WP_Error $result  Failure, or true for a throttled attempt.
+	 * @return true|WP_Error Original result unless all sessions were revoked.
+	 */
+	private function enforce_session_limit( int $user_id, bool|WP_Error $result ): bool|WP_Error {
+		if ( ! is_wp_error( $result ) || 'invalid_grant' !== $result->get_error_code() ) {
+			$expires_at = $this->token_manager->get_expiration_time( $user_id );
+			// Without a known expiry we cannot establish a bounded grace period.
+			if ( null !== $expires_at && $expires_at > time() - HOUR_IN_SECONDS ) {
+				return $result;
+			}
+		}
+
+		// Tokens are shared. End every session before removing the credentials
+		// that cause subsequent requests to check the user's access.
+		WP_Session_Tokens::get_instance( $user_id )->destroy_all();
+		$this->token_manager->clear_tokens( $user_id );
+
+		return new WP_Error(
+			'oidc_sessions_revoked',
+			__( 'Your session has ended. Please sign in again.', 'secure-oidc-login' )
+		);
+	}
+
+	/**
+	 * Exchange, validate and persist tokens while holding the per-user lock.
+	 *
+	 * @param int $user_id The WordPress user ID.
+	 * @return true|WP_Error True on success, WP_Error on failure.
+	 */
+	private function refresh_locked( int $user_id ): bool|WP_Error {
 
 		// Get the refresh token
 		$refresh_token = $this->token_manager->get_refresh_token( $user_id );
@@ -268,7 +312,7 @@ class OIDC_Token_Refresh {
 		// Call the IdP to refresh the token
 		$tokens = $this->client->refresh_token( $refresh_token );
 		if ( is_wp_error( $tokens ) ) {
-			$this->log_refresh_failure( $user_id, $tokens->get_error_message() );
+			$this->log_refresh_failure( $user_id, 'Token endpoint request failed' );
 			return $tokens;
 		}
 
@@ -303,58 +347,94 @@ class OIDC_Token_Refresh {
 			return $store_result;
 		}
 
-		// Release the lock on success; the updated expiry prevents redundant refreshes.
-		$this->release_refresh_lock( $user_id );
-
-		// Log success
-		$this->log_refresh_success( $user_id );
-
 		return true;
 	}
 
 	/**
 	 * Atomically acquire the per-user refresh lock.
 	 *
-	 * CONCURRENCY: get_transient()+set_transient() is a non-atomic check-then-set,
-	 * so two requests could both miss the lock and both refresh. add_option() maps
-	 * to INSERT IGNORE on the option_name unique key, making the acquire atomic
-	 * across concurrent requests with or without a persistent object cache.
-	 *
-	 * The stored timestamp gives the lock a TTL: locks from crashed requests expire
-	 * after REFRESH_LOCK_TTL, and because the lock is only released on success, a
-	 * failed refresh leaves it in place so the TTL throttles retry storms against
-	 * a struggling IdP.
+	 * add_option() can overwrite a concurrent claim. Use the unique key for
+	 * new locks and a conditional update for expired locks, never an
+	 * unconditional delete followed by a second claim.
 	 *
 	 * @param int $user_id The WordPress user ID.
-	 * @return bool True if the lock was acquired, false if another request holds it.
+	 * @return int|null Acquisition timestamp, or null if not acquired.
 	 */
-	private function acquire_refresh_lock( int $user_id ): bool {
-		$lock_key = self::REFRESH_LOCK_PREFIX . $user_id;
-
-		if ( add_option( $lock_key, (string) time(), '', false ) ) {
-			return true;
+	private function acquire_refresh_lock( int $user_id ): ?int {
+		global $wpdb;
+		if ( ! is_object( $wpdb ) || empty( $wpdb->options ) || ! method_exists( $wpdb, 'prepare' ) || ! method_exists( $wpdb, 'query' ) ) {
+			return null;
 		}
 
-		$acquired_at = (int) get_option( $lock_key, 0 );
-		if ( time() - $acquired_at < self::REFRESH_LOCK_TTL ) {
-			return false;
+		$key     = self::REFRESH_LOCK_PREFIX . $user_id;
+		$now     = time();
+		$claimed = $wpdb->query(
+			$wpdb->prepare(
+				"INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %d, 'no')",
+				$key,
+				$now
+			)
+		);
+		if ( 0 === $claimed ) {
+			$claimed = $wpdb->query(
+				$wpdb->prepare(
+					"UPDATE {$wpdb->options} SET option_value = %d WHERE option_name = %s AND CAST(option_value AS UNSIGNED) <= %d",
+					$now,
+					$key,
+					$now - self::REFRESH_LOCK_TTL
+				)
+			);
+		}
+		if ( 1 !== $claimed ) {
+			return null;
 		}
 
-		// The existing lock is past its TTL (crashed request or failed refresh):
-		// clear it and retry the atomic acquire. If a concurrent request wins the
-		// add_option() race here, this request correctly backs off.
-		delete_option( $lock_key );
-		return add_option( $lock_key, (string) time(), '', false );
+		$this->maybe_sweep_expired_locks();
+		return $now;
 	}
 
 	/**
-	 * Release the per-user refresh lock.
+	 * Release only this request's claim, not a later owner's replacement.
 	 *
-	 * @param int $user_id The WordPress user ID.
-	 * @return void
+	 * @param int $user_id     The WordPress user ID.
+	 * @param int $acquired_at Acquisition timestamp.
 	 */
-	private function release_refresh_lock( int $user_id ): void {
-		delete_option( self::REFRESH_LOCK_PREFIX . $user_id );
+	private function release_refresh_lock( int $user_id, int $acquired_at ): void {
+		global $wpdb;
+		$wpdb->query(
+			$wpdb->prepare(
+				"DELETE FROM {$wpdb->options} WHERE option_name = %s AND option_value = %s",
+				self::REFRESH_LOCK_PREFIX . $user_id,
+				(string) $acquired_at
+			)
+		);
+	}
+
+	/**
+	 * Remove abandoned locks even for users who never return.
+	 *
+	 * @param bool $force Bypass sampling for deterministic tests.
+	 */
+	private function maybe_sweep_expired_locks( bool $force = false ): void {
+		global $wpdb;
+		if ( ! is_object( $wpdb ) || empty( $wpdb->options ) || ! method_exists( $wpdb, 'query' ) || ! method_exists( $wpdb, 'prepare' ) || ! method_exists( $wpdb, 'esc_like' ) ) {
+			return;
+		}
+		try {
+			if ( ! $force && 1 !== random_int( 1, 100 ) ) {
+				return;
+			}
+		} catch ( \Throwable $e ) {
+			return; // Sampling failure must not prevent a refresh.
+		}
+
+		$wpdb->query(
+			$wpdb->prepare(
+				"DELETE FROM {$wpdb->options} WHERE option_name LIKE %s AND CAST(option_value AS UNSIGNED) <= %d LIMIT 100",
+				$wpdb->esc_like( self::REFRESH_LOCK_PREFIX ) . '%',
+				time() - self::REFRESH_LOCK_TTL
+			)
+		);
 	}
 
 	/**

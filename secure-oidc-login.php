@@ -1027,6 +1027,9 @@ class Secure_OIDC_Login {
 	/**
 	 * Handle user logout, optionally performing single logout with the IdP.
 	 *
+	 * WordPress has already removed the browser's session when wp_logout
+	 * fires. Other sessions still need the user's shared tokens for refresh.
+	 *
 	 * @param int|null $user_id The ID of the user logging out.
 	 */
 	public function handle_logout( ?int $user_id = null ): void {
@@ -1055,8 +1058,9 @@ class Secure_OIDC_Login {
 			}
 		}
 
-		// Clean up all stored OIDC tokens using token manager
-		$this->token_manager->clear_tokens( $user_id );
+		if ( empty( WP_Session_Tokens::get_instance( $user_id )->get_all() ) ) {
+			$this->token_manager->clear_tokens( $user_id );
+		}
 
 		// Redirect to IdP logout if single logout is enabled
 		if ( ! empty( $id_token ) && ! empty( $end_session_endpoint ) ) {
@@ -1086,8 +1090,8 @@ class Secure_OIDC_Login {
 	 * they expire. A token that is merely inside the refresh buffer is
 	 * refreshed after the response has been sent (shutdown hook), so the page
 	 * render never waits on the IdP round trip; only a fully expired token is
-	 * refreshed synchronously. If that synchronous refresh fails, logs out
-	 * the user.
+	 * refreshed synchronously. End the current request only when the refresh
+	 * handler has revoked the user's sessions, not on a temporary failure.
 	 *
 	 * @since 0.7.0
 	 */
@@ -1107,24 +1111,11 @@ class Secure_OIDC_Login {
 		$user_id = get_current_user_id();
 		$result  = $this->token_refresh->maybe_refresh_async( $user_id );
 
-		// If refresh failed and we should enforce it, log out the user
-		if ( is_wp_error( $result ) ) {
-			// Log the failure
-			error_log(
-				sprintf(
-					'[Secure OIDC Login] Token refresh failed for user %d: %s',
-					$user_id,
-					$result->get_error_message()
-				)
-			);
-
-			// Only force logout if the token is actually expired (not just failed to refresh)
-			// This prevents logout during temporary IdP issues
-			if ( $this->token_manager->is_token_expired( $user_id, 0 ) ) {
-				wp_logout();
-				wp_safe_redirect( wp_login_url() );
-				exit;
-			}
+		// Refresh already destroyed the server-side sessions. Clear this browser's cookie too.
+		if ( is_wp_error( $result ) && 'oidc_sessions_revoked' === $result->get_error_code() ) {
+			wp_logout();
+			wp_safe_redirect( wp_login_url() );
+			exit;
 		}
 	}
 
