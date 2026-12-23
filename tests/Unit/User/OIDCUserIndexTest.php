@@ -21,6 +21,8 @@ use WP_User;
  */
 class OIDCUserIndexTest extends OIDCTestCase
 {
+    private const ISSUER = 'https://idp.example.com';
+
     /**
      * Build a WP_User with the given ID.
      *
@@ -71,7 +73,7 @@ class OIDCUserIndexTest extends OIDCTestCase
             return 'oidc_subject' === $key ? 'user-123-abc' : [];
         });
 
-        $result = OIDC_User_Index::find_user_by_subject('user-123-abc');
+        $result = OIDC_User_Index::find_user_by_subject('user-123-abc', self::ISSUER);
 
         $this->assertSame($user, $result);
         $this->assertSame(
@@ -102,7 +104,10 @@ class OIDCUserIndexTest extends OIDCTestCase
         });
         // The stale user was relinked to a different subject at some point.
         Functions\when('get_user_meta')->alias(function ($user_id, $key, $single = false) {
-            return 'oidc_subject' === $key ? 'someone-else' : [];
+            if ('oidc_issuer' === $key) {
+                return self::ISSUER;
+            }
+            return 42 === $user_id ? 'user-123-abc' : 'someone-else';
         });
         Functions\when('delete_user_meta')->alias(function ($user_id, $key) use (&$deleted) {
             $deleted[] = [$user_id, $key];
@@ -110,7 +115,7 @@ class OIDCUserIndexTest extends OIDCTestCase
         });
         Functions\when('update_user_meta')->justReturn(true);
 
-        $result = OIDC_User_Index::find_user_by_subject('user-123-abc');
+        $result = OIDC_User_Index::find_user_by_subject('user-123-abc', self::ISSUER);
 
         $this->assertSame($real_user, $result);
         $this->assertContains(
@@ -135,12 +140,13 @@ class OIDCUserIndexTest extends OIDCTestCase
             }
             return [];
         });
+        Functions\when('get_user_meta')->alias(fn($user_id, $key) => 'oidc_issuer' === $key ? self::ISSUER : 'user-123-abc');
         Functions\when('update_user_meta')->alias(function ($user_id, $key, $value) use (&$indexed) {
             $indexed[] = [$user_id, $key, $value];
             return true;
         });
 
-        $result = OIDC_User_Index::find_user_by_subject('user-123-abc');
+        $result = OIDC_User_Index::find_user_by_subject('user-123-abc', self::ISSUER);
 
         $this->assertSame($user, $result);
         $this->assertSame(
@@ -157,11 +163,70 @@ class OIDCUserIndexTest extends OIDCTestCase
     {
         Functions\when('get_users')->justReturn([]);
 
-        $this->assertNull(OIDC_User_Index::find_user_by_subject('unknown-subject'));
+        $this->assertNull(OIDC_User_Index::find_user_by_subject('unknown-subject', self::ISSUER));
     }
 
     /**
-     * Test link_subject writes the legacy row and the indexed row.
+     * Test subjects the database considers equal do not resolve to a user.
+     *
+     * Regression test for #103: WordPress collations ignore case, accents and
+     * trailing spaces, so the query can return a user with a similar subject.
+     *
+     * @dataProvider similarSubjectProvider
+     */
+    public function testFindUserBySubjectRejectsSimilarSubject(string $subject): void
+    {
+        $user = $this->makeUser(42);
+
+        Functions\when('get_users')->alias(
+            fn($args) => 'oidc_subject' === $args['meta_key'] ? [$user] : []
+        );
+        Functions\when('get_user_meta')->alias(fn($user_id, $key) => 'oidc_issuer' === $key ? self::ISSUER : 'alice');
+        Functions\expect('update_user_meta')->never();
+
+        $this->assertNull(OIDC_User_Index::find_user_by_subject($subject, self::ISSUER));
+    }
+
+    /**
+     * Subjects MySQL treats as equal to "alice".
+     *
+     * @return array<string, array{string}>
+     */
+    public static function similarSubjectProvider(): array
+    {
+        return [
+            'case' => ['ALICE'],
+            'accent' => ["alic\u{e9}"],
+            'trailing spaces' => ['alice   '],
+        ];
+    }
+
+    /**
+     * Test a similar subject returned first does not hide the exact match.
+     */
+    public function testFindUserBySubjectLooksPastSimilarSubject(): void
+    {
+        $similar = $this->makeUser(7);
+        $exact = $this->makeUser(42);
+
+        Functions\when('get_users')->alias(function ($args) use ($similar, $exact) {
+            if ('oidc_subject' !== $args['meta_key']) {
+                return [];
+            }
+            return array_slice([$similar, $exact], 0, $args['number'] ?? null);
+        });
+        Functions\when('get_user_meta')->alias(
+            fn($user_id, $key) => 'oidc_issuer' === $key ? self::ISSUER : (42 === $user_id ? 'alice' : 'ALICE')
+        );
+        Functions\when('update_user_meta')->justReturn(true);
+
+        $this->assertSame($exact, OIDC_User_Index::find_user_by_subject('alice', self::ISSUER));
+    }
+
+    /**
+     * Test link_subject writes the issuer, the legacy row and the indexed row.
+     *
+     * The issuer must come first: a subject without one matches any issuer.
      */
     public function testLinkSubjectWritesLegacyAndIndexedRows(): void
     {
@@ -173,11 +238,12 @@ class OIDCUserIndexTest extends OIDCTestCase
             return true;
         });
 
-        $result = OIDC_User_Index::link_subject(42, 'user-123-abc');
+        $result = OIDC_User_Index::link_subject(42, 'user-123-abc', self::ISSUER);
 
         $this->assertTrue($result);
         $this->assertSame(
             [
+                [42, 'oidc_issuer', self::ISSUER],
                 [42, 'oidc_subject', 'user-123-abc'],
                 [42, OIDC_User_Index::subject_index_key('user-123-abc'), '1'],
             ],
@@ -200,7 +266,7 @@ class OIDCUserIndexTest extends OIDCTestCase
             return true;
         });
 
-        $result = OIDC_User_Index::link_subject(42, 'new-subject');
+        $result = OIDC_User_Index::link_subject(42, 'new-subject', self::ISSUER);
 
         $this->assertTrue($result);
         $this->assertSame(
@@ -222,7 +288,7 @@ class OIDCUserIndexTest extends OIDCTestCase
         $updated = [];
         $deleted = false;
 
-        Functions\when('get_user_meta')->justReturn('user-123-abc');
+        Functions\when('get_user_meta')->alias(fn($user_id, $key) => 'oidc_issuer' === $key ? self::ISSUER : 'user-123-abc');
         // WP reports an unchanged value as false for every write here.
         Functions\when('update_user_meta')->alias(function ($user_id, $key, $value) use (&$updated) {
             $updated[] = $key;
@@ -233,11 +299,11 @@ class OIDCUserIndexTest extends OIDCTestCase
             return true;
         });
 
-        $result = OIDC_User_Index::link_subject(42, 'user-123-abc');
+        $result = OIDC_User_Index::link_subject(42, 'user-123-abc', self::ISSUER);
 
         $this->assertTrue($result);
         $this->assertSame(
-            ['oidc_subject', OIDC_User_Index::subject_index_key('user-123-abc')],
+            ['oidc_issuer', 'oidc_subject', OIDC_User_Index::subject_index_key('user-123-abc')],
             $updated,
             'The indexed row must still be asserted on an idempotent re-link'
         );
@@ -250,24 +316,52 @@ class OIDCUserIndexTest extends OIDCTestCase
      */
     public function testLinkSubjectReturnsFalseWhenLegacyWriteFails(): void
     {
-        $update_calls = 0;
+        $updated = [];
         $deleted = false;
 
         Functions\when('get_user_meta')->justReturn('old-subject');
-        Functions\when('update_user_meta')->alias(function () use (&$update_calls) {
-            $update_calls++;
-            return false;
+        Functions\when('update_user_meta')->alias(function ($user_id, $key) use (&$updated) {
+            $updated[] = $key;
+            return 'oidc_issuer' === $key;
         });
         Functions\when('delete_user_meta')->alias(function () use (&$deleted) {
             $deleted = true;
             return true;
         });
 
-        $result = OIDC_User_Index::link_subject(42, 'new-subject');
+        $result = OIDC_User_Index::link_subject(42, 'new-subject', self::ISSUER);
 
         $this->assertFalse($result);
-        $this->assertSame(1, $update_calls, 'The index row must not be written when the legacy write fails');
+        $this->assertSame(['oidc_issuer', 'oidc_subject'], $updated, 'The index row must not be written when the legacy write fails');
         $this->assertFalse($deleted);
+    }
+
+    /**
+     * Test link_subject reports failure when the issuer cannot be stored.
+     */
+    public function testLinkSubjectReturnsFalseWhenIssuerWriteFails(): void
+    {
+        Functions\when('get_user_meta')->justReturn('');
+        Functions\when('update_user_meta')->alias(fn($user_id, $key) => 'oidc_issuer' !== $key);
+
+        $this->assertFalse(OIDC_User_Index::link_subject(42, 'user-123-abc', self::ISSUER));
+    }
+
+    /**
+     * Test get_linked_user_ids tells a failed query from an empty result.
+     */
+    public function testGetLinkedUserIds(): void
+    {
+        $GLOBALS['wpdb'] = new \wpdb();
+        $GLOBALS['wpdb']->col = ['3', '7'];
+        $this->assertSame([3, 7], OIDC_User_Index::get_linked_user_ids());
+
+        $GLOBALS['wpdb']->col = [];
+        $this->assertSame([], OIDC_User_Index::get_linked_user_ids());
+
+        $GLOBALS['wpdb']->last_error = 'server has gone away';
+        $this->assertFalse(OIDC_User_Index::get_linked_user_ids());
+        unset($GLOBALS['wpdb']);
     }
 
     /**
@@ -380,5 +474,48 @@ class OIDCUserIndexTest extends OIDCTestCase
 
         $this->assertSame([[7, OIDC_User_Index::sid_index_key($sid_hash), '1']], $updated);
         $this->assertSame([[7, OIDC_User_Index::sid_index_key($sid_hash)]], $deleted);
+    }
+
+    /**
+     * Test unlink_all_users removes the authoritative rows of every user.
+     *
+     * @dataProvider unlinkAllUsersProvider
+     *
+     * @param int|null  $linked   Number of linked users, or null if the count fails.
+     * @param bool      $deleted  Result of the delete.
+     * @param int|false $expected Expected return value.
+     */
+    public function testUnlinkAllUsers(?int $linked, bool $deleted, int|false $expected): void
+    {
+        $GLOBALS['wpdb'] = new \wpdb();
+        $GLOBALS['wpdb']->var = null === $linked ? null : (string) $linked;
+        $keys = [];
+        Functions\when('delete_metadata')->alias(function ($type, $id, $key, $value, $all) use (&$keys, $deleted) {
+            $keys[] = $key;
+            return $deleted;
+        });
+
+        $result = OIDC_User_Index::unlink_all_users();
+        unset($GLOBALS['wpdb']);
+
+        $this->assertSame($expected, $result);
+        // Issuer rows must stay: deleting them could strip the issuer from a link
+        // made during the reset, and that link would then match any issuer.
+        $this->assertSame($linked > 0 ? ['oidc_subject'] : [], $keys);
+    }
+
+    /**
+     * Linked user counts, delete outcomes and expected results.
+     *
+     * @return array<string, array{int|null, bool, int|false}>
+     */
+    public static function unlinkAllUsersProvider(): array
+    {
+        return [
+            'links removed' => [3, true, 3],
+            'nothing linked' => [0, false, 0],
+            'delete failed' => [3, false, false],
+            'count failed' => [null, true, false],
+        ];
     }
 }

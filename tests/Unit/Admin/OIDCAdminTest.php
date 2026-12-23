@@ -1842,4 +1842,217 @@ class OIDCAdminTest extends OIDCTestCase
 
         $this->assertTrue($result['authorization_response_iss_parameter_supported']);
     }
+
+    /**
+     * Test a permitted, confirmed request signs out the other linked users,
+     * resets the links and redirects.
+     */
+    public function testIdentityLinkResetUnlinksUsers(): void
+    {
+        $outcome = null;
+        $this->stubIdentityLinkReset();
+        Functions\when('set_transient')->alias(function ($key, $value) use (&$outcome) {
+            $outcome = [$key, $value];
+            return true;
+        });
+        $GLOBALS['wpdb']->col = ['1', '7', '9'];
+        \WP_Session_Tokens::reset();
+        // Users must be signed out while they are still linked.
+        $signed_out = [];
+        Functions\when('delete_metadata')->alias(function ($type, $id, $key) use (&$signed_out) {
+            $signed_out[$key] = \WP_Session_Tokens::$destroyed_user_ids;
+            return true;
+        });
+
+        $this->assertSame('redirect', $this->runIdentityLinkReset());
+        $this->assertSame(['secure_oidc_identity_links_reset', ['count' => 5]], $outcome);
+        $this->assertSame([7, 9], $signed_out['oidc_subject'], 'Everyone but the current user (1) is signed out');
+        $this->assertArrayHasKey('oidc_refresh_token', $signed_out);
+        $this->assertArrayHasKey('oidc_sid_hash', $signed_out, 'Session IDs of the old provider are forgotten');
+    }
+
+    /**
+     * Test someone who signs in while the reset runs is signed out as well.
+     */
+    public function testIdentityLinkResetSignsOutUsersWhoSignInMeanwhile(): void
+    {
+        $this->stubIdentityLinkReset();
+        Functions\when('set_transient')->justReturn(true);
+        $GLOBALS['wpdb']->col = ['1', '7'];
+        \WP_Session_Tokens::reset();
+        Functions\when('delete_metadata')->alias(function ($type, $id, $key) {
+            if ('oidc_access_token' === $key) {
+                // After the first sign-out: user 7 signs in again, user 9 for the first time.
+                $GLOBALS['wpdb']->col = ['1', '7', '9'];
+            } elseif ('oidc_subject' === $key) {
+                \WP_Session_Tokens::reset();
+            }
+            return true;
+        });
+
+        $this->assertSame('redirect', $this->runIdentityLinkReset());
+        $this->assertSame([7, 9], \WP_Session_Tokens::$destroyed_user_ids, 'Signed out after unlinking, except the current user (1)');
+    }
+
+    /**
+     * Test links are kept, and failure reported, when stored data cannot be deleted.
+     *
+     * @dataProvider resetCleanupKeys
+     */
+    public function testIdentityLinkResetStopsWhenCleanupFails(string $failing_key): void
+    {
+        $outcome = null;
+        $deleted = [];
+        $this->stubIdentityLinkReset();
+        Functions\when('set_transient')->alias(function ($key, $value) use (&$outcome) {
+            $outcome = $value;
+            return true;
+        });
+        $GLOBALS['wpdb']->col = ['1', '7'];
+        Functions\when('delete_metadata')->alias(function ($type, $id, $key) use (&$deleted, $failing_key) {
+            $deleted[] = $key;
+            $GLOBALS['wpdb']->last_error = $key === $failing_key ? 'server has gone away' : '';
+            return $key !== $failing_key;
+        });
+
+        $this->assertSame('redirect', $this->runIdentityLinkReset());
+        $this->assertSame(['count' => false], $outcome);
+        $this->assertNotContains('oidc_subject', $deleted);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function resetCleanupKeys(): array
+    {
+        return ['tokens' => ['oidc_id_token'], 'session IDs' => ['oidc_sid_hash']];
+    }
+
+    /**
+     * Test nothing is unlinked when the linked accounts cannot be read.
+     */
+    public function testIdentityLinkResetStopsWhenLinkedUsersCannotBeRead(): void
+    {
+        $outcome = null;
+        $this->stubIdentityLinkReset();
+        Functions\when('set_transient')->alias(function ($key, $value) use (&$outcome) {
+            $outcome = $value;
+            return true;
+        });
+        $GLOBALS['wpdb']->last_error = 'server has gone away';
+        Functions\expect('delete_metadata')->never();
+
+        $this->assertSame('redirect', $this->runIdentityLinkReset());
+        $this->assertSame(['count' => false], $outcome);
+    }
+
+    /**
+     * Test a request with an invalid nonce changes nothing.
+     */
+    public function testIdentityLinkResetRequiresNonce(): void
+    {
+        $this->stubIdentityLinkReset();
+        Functions\when('wp_verify_nonce')->justReturn(false);
+        Functions\expect('delete_metadata')->never();
+
+        $this->assertSame('denied', $this->runIdentityLinkReset());
+    }
+
+    /**
+     * Test site administrators cannot reset links on multisite, where user
+     * meta is shared with super admins and every other site.
+     */
+    public function testIdentityLinkResetNeedsNetworkAdminOnMultisite(): void
+    {
+        $this->stubIdentityLinkReset();
+        Functions\when('is_multisite')->justReturn(true);
+        Functions\when('current_user_can')->alias(fn($cap) => 'manage_options' === $cap);
+        Functions\expect('delete_metadata')->never();
+
+        $this->assertSame('denied', $this->runIdentityLinkReset());
+        $this->assertStringNotContainsString('Reset Identity Links', $this->renderSettingsPage());
+    }
+
+    /**
+     * Test the settings page shows the button, disabled when nothing is linked.
+     */
+    public function testSettingsPageShowsIdentityLinkReset(): void
+    {
+        $this->stubIdentityLinkReset();
+
+        $html = $this->renderSettingsPage();
+        $this->assertStringContainsString('value="secure_oidc_reset_identity_links"', $html);
+        $this->assertStringContainsString('<strong>5</strong>', $html);
+        $this->assertStringNotContainsString(' disabled>', $html);
+
+        $GLOBALS['wpdb']->var = '0';
+        $this->assertStringContainsString(' disabled>', $this->renderSettingsPage());
+    }
+
+    /**
+     * Test the notice after a reset reports success or failure.
+     */
+    public function testAdminNoticesReportIdentityLinkReset(): void
+    {
+        $this->stubIdentityLinkReset();
+        Functions\when('delete_transient')->justReturn(true);
+        $_GET['page'] = 'secure-oidc-login';
+
+        foreach ([5 => 'notice-success', 0 => 'notice-success', -1 => 'notice-error'] as $count => $class) {
+            Functions\when('get_transient')->alias(
+                fn($key) => 'secure_oidc_identity_links_reset' === $key ? ['count' => $count < 0 ? false : $count] : false
+            );
+            ob_start();
+            $this->admin->admin_notices();
+            $this->assertStringContainsString($class, (string) ob_get_clean());
+        }
+
+        unset($_GET['page']);
+    }
+
+    /**
+     * Stub the environment for the identity link reset, with 5 linked users.
+     */
+    private function stubIdentityLinkReset(): void
+    {
+        $GLOBALS['wpdb'] = new \wpdb();
+        $GLOBALS['wpdb']->var = '5';
+        $_POST['_wpnonce'] = 'nonce';
+        Functions\stubs([
+            'is_multisite' => false,
+            'get_current_user_id' => 1,
+            'number_format_i18n' => static fn($number) => (string) $number,
+            'admin_url' => static fn($path = '') => 'https://example.com/wp-admin/' . $path,
+            'wp_nonce_field' => null,
+        ]);
+        Functions\when('submit_button')->justReturn(null);
+        // Throw where WordPress would end the request.
+        Functions\when('wp_die')->alias(fn() => throw new \RuntimeException('denied'));
+        Functions\when('wp_safe_redirect')->alias(fn() => throw new \RuntimeException('redirect'));
+    }
+
+    /**
+     * Run the reset handler and report how the request ended.
+     */
+    private function runIdentityLinkReset(): string
+    {
+        try {
+            $this->admin->handle_identity_link_reset();
+        } catch (\RuntimeException $e) {
+            return $e->getMessage();
+        } finally {
+            unset($_POST['_wpnonce']);
+        }
+        return 'returned';
+    }
+
+    /**
+     * Render the settings page to a string.
+     */
+    private function renderSettingsPage(): string
+    {
+        ob_start();
+        $this->admin->render_settings_page();
+        return (string) ob_get_clean();
+    }
 }

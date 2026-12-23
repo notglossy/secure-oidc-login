@@ -61,6 +61,16 @@ class OIDC_User_Index {
 	const LEGACY_SUBJECT_META_KEY = 'oidc_subject';
 
 	/**
+	 * Meta key holding the issuer that the linked subject belongs to.
+	 *
+	 * A subject is only unique within its issuer (OIDC Core §2). Links made by
+	 * versions before this row existed have no issuer until the next login.
+	 *
+	 * @var string
+	 */
+	const ISSUER_META_KEY = 'oidc_issuer';
+
+	/**
 	 * Build the indexed meta key for an OIDC subject.
 	 *
 	 * @param string $subject The raw sub claim value.
@@ -88,53 +98,100 @@ class OIDC_User_Index {
 	 * index existed - lazily indexing the user on a fallback hit.
 	 *
 	 * @param string $subject The raw sub claim value.
+	 * @param string $issuer  The validated iss claim value.
 	 * @return WP_User|null User object or null if not found.
 	 */
-	public static function find_user_by_subject( string $subject ): ?WP_User {
-		$indexed = get_users(
-			array(
-				'meta_key' => self::subject_index_key( $subject ),
-				'number'   => 1,
-			)
-		);
+	public static function find_user_by_subject( string $subject, string $issuer ): ?WP_User {
+		// Not limited to one row: two issuers can use the same subject for
+		// different people, and they share an index key.
+		$indexed = get_users( array( 'meta_key' => self::subject_index_key( $subject ) ) );
 
-		if ( ! empty( $indexed ) ) {
-			$user = $indexed[0];
-
+		foreach ( $indexed as $user ) {
 			// SECURITY: Verify against the authoritative legacy row so a stale
 			// index row (e.g. left behind by an older build that relinked the
 			// account without touching the index) can never resolve the wrong
 			// user.
-			if ( get_user_meta( $user->ID, self::LEGACY_SUBJECT_META_KEY, true ) === $subject ) {
+			if ( get_user_meta( $user->ID, self::LEGACY_SUBJECT_META_KEY, true ) !== $subject ) {
+				delete_user_meta( $user->ID, self::subject_index_key( $subject ) );
+			} elseif ( self::issuer_matches( $user->ID, $issuer ) ) {
 				return $user;
 			}
-
-			delete_user_meta( $user->ID, self::subject_index_key( $subject ) );
 		}
 
 		$users = get_users(
 			array(
 				'meta_key'   => self::LEGACY_SUBJECT_META_KEY,
 				'meta_value' => $subject,
-				'number'     => 1,
 			)
 		);
 
-		if ( empty( $users ) ) {
-			return null;
+		// SECURITY: The database compares meta_value with the column collation,
+		// which ignores case, accents and trailing spaces, while sub is
+		// case-sensitive (OIDC Core §2). Only an exact match may resolve. The
+		// query is not limited to one row, so a near-match cannot hide it.
+		foreach ( $users as $user ) {
+			if ( get_user_meta( $user->ID, self::LEGACY_SUBJECT_META_KEY, true ) === $subject
+				&& self::issuer_matches( $user->ID, $issuer ) ) {
+				// Lazy migration: index this user so the next lookup skips the scan.
+				update_user_meta( $user->ID, self::subject_index_key( $subject ), '1' );
+
+				return $user;
+			}
 		}
 
-		// Lazy migration: index this user so the next lookup skips the scan.
-		update_user_meta( $users[0]->ID, self::subject_index_key( $subject ), '1' );
-
-		return $users[0];
+		return null;
 	}
 
 	/**
-	 * Store the subject-to-user link (legacy row plus indexed row).
+	 * Check whether a user's link belongs to the given issuer.
 	 *
-	 * Returns false only when the authoritative legacy row cannot be written,
-	 * in which case the index is not touched. A no-op write (the stored value
+	 * Links without a stored issuer predate the issuer row and match any issuer.
+	 *
+	 * @param int    $user_id The WordPress user ID.
+	 * @param string $issuer  The validated iss claim value.
+	 * @return bool True if the link belongs to the issuer or has none stored.
+	 */
+	private static function issuer_matches( int $user_id, string $issuer ): bool {
+		$stored = get_user_meta( $user_id, self::ISSUER_META_KEY, true );
+
+		return empty( $stored ) || $stored === $issuer;
+	}
+
+	/**
+	 * Check whether an account is already linked to a different identity.
+	 *
+	 * @param int    $user_id The WordPress user ID.
+	 * @param string $subject The raw sub claim value.
+	 * @param string $issuer  The validated iss claim value.
+	 * @return bool True if the account is linked to another subject or issuer.
+	 */
+	public static function is_linked_to_other_identity( int $user_id, string $subject, string $issuer ): bool {
+		$linked = get_user_meta( $user_id, self::LEGACY_SUBJECT_META_KEY, true );
+
+		// An issuer row without a subject is a leftover, not a link.
+		return ! empty( $linked ) && ( $linked !== $subject || ! self::issuer_matches( $user_id, $issuer ) );
+	}
+
+	/**
+	 * Store the issuer for a link that does not have one yet.
+	 *
+	 * Best-effort: if the write fails, the next login tries again.
+	 *
+	 * @param int    $user_id The WordPress user ID.
+	 * @param string $issuer  The validated iss claim value.
+	 * @return void
+	 */
+	public static function record_missing_issuer( int $user_id, string $issuer ): void {
+		if ( empty( get_user_meta( $user_id, self::ISSUER_META_KEY, true ) ) ) {
+			update_user_meta( $user_id, self::ISSUER_META_KEY, $issuer );
+		}
+	}
+
+	/**
+	 * Store the subject-to-user link (legacy row, issuer row and indexed row).
+	 *
+	 * Returns false only when the authoritative legacy row or the issuer cannot
+	 * be written, in which case the index is not touched. A no-op write (the stored value
 	 * already equals $subject, which update_user_meta() also reports as
 	 * false) counts as success, so idempotent re-links - e.g. two concurrent
 	 * first logins linking the same account - cannot fail authentication.
@@ -144,10 +201,18 @@ class OIDC_User_Index {
 	 *
 	 * @param int    $user_id The WordPress user ID.
 	 * @param string $subject The raw sub claim value.
+	 * @param string $issuer  The validated iss claim value.
 	 * @return int|bool Result of the legacy meta write (meta ID, true, or false).
 	 */
-	public static function link_subject( int $user_id, string $subject ): int|bool {
+	public static function link_subject( int $user_id, string $subject, string $issuer ): int|bool {
 		$previous = get_user_meta( $user_id, self::LEGACY_SUBJECT_META_KEY, true );
+
+		// SECURITY: The issuer is written first. An issuer without a subject is
+		// ignored, but a subject without an issuer would match any issuer.
+		if ( false === update_user_meta( $user_id, self::ISSUER_META_KEY, $issuer )
+			&& get_user_meta( $user_id, self::ISSUER_META_KEY, true ) !== $issuer ) {
+			return false;
+		}
 
 		$result = update_user_meta( $user_id, self::LEGACY_SUBJECT_META_KEY, $subject );
 
@@ -171,6 +236,83 @@ class OIDC_User_Index {
 		update_user_meta( $user_id, self::subject_index_key( $subject ), '1' );
 
 		return $result;
+	}
+
+	/**
+	 * Count the accounts that are linked to an OIDC identity.
+	 *
+	 * On multisite this covers the whole network, because user meta is shared.
+	 *
+	 * @return int|false Number of linked accounts, or false if the query failed.
+	 */
+	public static function count_linked_users(): int|false {
+		global $wpdb;
+
+		$count = $wpdb->get_var(
+			$wpdb->prepare(
+				"SELECT COUNT(DISTINCT user_id) FROM {$wpdb->usermeta} WHERE meta_key = %s",
+				self::LEGACY_SUBJECT_META_KEY
+			)
+		);
+
+		// COUNT() always returns a row, so null means the query failed.
+		return null === $count ? false : (int) $count;
+	}
+
+	/**
+	 * Get the IDs of the accounts that are linked to an OIDC identity.
+	 *
+	 * @return array<int, int>|false User IDs, or false if the query failed.
+	 */
+	public static function get_linked_user_ids(): array|false {
+		global $wpdb;
+
+		$ids = $wpdb->get_col(
+			$wpdb->prepare(
+				"SELECT DISTINCT user_id FROM {$wpdb->usermeta} WHERE meta_key = %s",
+				self::LEGACY_SUBJECT_META_KEY
+			)
+		);
+
+		// get_col() returns an empty array when the query fails.
+		return '' === $wpdb->last_error ? array_map( 'intval', $ids ) : false;
+	}
+
+	/**
+	 * Delete a meta key from every user.
+	 *
+	 * @param string $meta_key The meta key.
+	 * @return bool False if the database reported an error. Finding no rows is a success.
+	 */
+	public static function delete_for_all_users( string $meta_key ): bool {
+		global $wpdb;
+
+		// delete_metadata() also returns false when there is nothing to delete.
+		return delete_metadata( 'user', 0, $meta_key, '', true ) || '' === $wpdb->last_error;
+	}
+
+	/**
+	 * Remove the identity link from every account.
+	 *
+	 * Index rows left behind are
+	 * harmless: find_user_by_subject() verifies each one against the
+	 * authoritative row and removes it on the first miss.
+	 *
+	 * @return int|false Number of accounts that were linked, or false on failure.
+	 */
+	public static function unlink_all_users(): int|false {
+		$count = self::count_linked_users();
+
+		if ( ! $count ) {
+			return $count;
+		}
+
+		// delete_metadata() with $delete_all also clears the affected user meta caches.
+		// SECURITY: Issuer rows are left in place. Without a subject they are ignored,
+		// and the next link overwrites them. Deleting them here could strip the
+		// issuer from a link made while this runs, and that link would then match
+		// any issuer.
+		return delete_metadata( 'user', 0, self::LEGACY_SUBJECT_META_KEY, '', true ) ? $count : false;
 	}
 
 	/**

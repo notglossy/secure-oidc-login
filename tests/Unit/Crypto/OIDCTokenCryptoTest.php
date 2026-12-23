@@ -53,16 +53,16 @@ class OIDCTokenCryptoTest extends OIDCTestCase
     }
 
     /**
-     * Test encrypt returns v2 prefixed encrypted string.
+     * Test encrypt returns v3 prefixed encrypted string.
      */
-    public function testEncryptReturnsV2PrefixedString(): void
+    public function testEncryptReturnsV3PrefixedString(): void
     {
         $plaintext = 'test-token-value';
 
         $result = OIDC_Token_Crypto::encrypt($plaintext);
 
         $this->assertIsString($result);
-        $this->assertStringStartsWith('enc:v2:', $result);
+        $this->assertStringStartsWith('enc:v3:', $result);
     }
 
     /**
@@ -130,12 +130,12 @@ class OIDCTokenCryptoTest extends OIDCTestCase
     }
 
     /**
-     * Test decrypt_if_needed returns WP_Error for invalid v2 payload.
+     * Test decrypt_if_needed returns WP_Error for invalid v3 payload.
      */
-    public function testDecryptIfNeededReturnsErrorForInvalidV2Payload(): void
+    public function testDecryptIfNeededReturnsErrorForInvalidV3Payload(): void
     {
         // Invalid base64 content
-        $invalid = 'enc:v2:not-valid-base64!!!';
+        $invalid = 'enc:v3:not-valid-base64!!!';
 
         $result = OIDC_Token_Crypto::decrypt_if_needed($invalid);
 
@@ -143,12 +143,12 @@ class OIDCTokenCryptoTest extends OIDCTestCase
     }
 
     /**
-     * Test decrypt_if_needed returns WP_Error for truncated v2 payload.
+     * Test decrypt_if_needed returns WP_Error for truncated v3 payload.
      */
-    public function testDecryptIfNeededReturnsErrorForTruncatedV2Payload(): void
+    public function testDecryptIfNeededReturnsErrorForTruncatedV3Payload(): void
     {
         // Base64-encoded content that's too short
-        $truncated = 'enc:v2:' . base64_encode('short');
+        $truncated = 'enc:v3:' . base64_encode('short');
 
         $result = OIDC_Token_Crypto::decrypt_if_needed($truncated);
 
@@ -156,7 +156,7 @@ class OIDCTokenCryptoTest extends OIDCTestCase
     }
 
     /**
-     * Test decrypt_if_needed returns WP_Error for tampered v2 payload.
+     * Test decrypt_if_needed returns WP_Error for tampered v3 payload.
      */
     public function testDecryptIfNeededReturnsErrorForTamperedPayload(): void
     {
@@ -227,9 +227,9 @@ class OIDCTokenCryptoTest extends OIDCTestCase
      */
     public function testConstantsAreDefined(): void
     {
-        $this->assertSame('enc:v2:', OIDC_Token_Crypto::PREFIX_V2);
-        $this->assertSame(12, OIDC_Token_Crypto::NONCE_LENGTH_V2);
-        $this->assertSame(32, OIDC_Token_Crypto::KEY_LENGTH_V2);
+        $this->assertSame('enc:v3:', OIDC_Token_Crypto::PREFIX_V3);
+        $this->assertSame(12, OIDC_Token_Crypto::NONCE_LENGTH_V3);
+        $this->assertSame(32, OIDC_Token_Crypto::KEY_LENGTH_V3);
 
     }
 
@@ -260,8 +260,8 @@ class OIDCTokenCryptoTest extends OIDCTestCase
         $this->assertIsString($encrypted2);
 
         // Extract payloads
-        $payload1 = base64_decode(substr($encrypted1, strlen('enc:v2:')), true);
-        $payload2 = base64_decode(substr($encrypted2, strlen('enc:v2:')), true);
+        $payload1 = base64_decode(substr($encrypted1, strlen('enc:v3:')), true);
+        $payload2 = base64_decode(substr($encrypted2, strlen('enc:v3:')), true);
 
         // Extract nonces (first 12 bytes)
         $nonce1 = substr($payload1, 0, 12);
@@ -300,9 +300,9 @@ class OIDCTokenCryptoTest extends OIDCTestCase
     }
 
     /**
-     * Test v2 decryption with wrong key fails.
+     * Test v3 decryption with wrong key fails.
      */
-    public function testV2DecryptionWithWrongKeyFails(): void
+    public function testV3DecryptionWithWrongKeyFails(): void
     {
         $plaintext = 'test-token';
 
@@ -313,12 +313,7 @@ class OIDCTokenCryptoTest extends OIDCTestCase
         // Try to decrypt with a different key
         Functions\when('wp_salt')->justReturn('different-salt-value');
 
-        $result = OIDC_Token_Crypto::decrypt_if_needed($encrypted);
-
-        // Should fail since the key is different
-        // Note: Due to test environment limitations, we can't always change wp_salt
-        // This test documents the expected behavior rather than enforcing it
-        $this->assertTrue(is_string($result) || is_wp_error($result));
+        $this->assertInstanceOf(WP_Error::class, OIDC_Token_Crypto::decrypt_if_needed($encrypted));
     }
 
     /**
@@ -369,11 +364,11 @@ class OIDCTokenCryptoTest extends OIDCTestCase
         $plaintext = 'test-token';
         $encrypted = OIDC_Token_Crypto::encrypt($plaintext);
 
-        // Should start with v2 prefix
-        $this->assertStringStartsWith('enc:v2:', $encrypted);
+        // Should start with v3 prefix
+        $this->assertStringStartsWith('enc:v3:', $encrypted);
 
         // Remove prefix and decode
-        $payload = base64_decode(substr($encrypted, strlen('enc:v2:')), true);
+        $payload = base64_decode(substr($encrypted, strlen('enc:v3:')), true);
 
         // Should decode successfully
         $this->assertNotFalse($payload);
@@ -383,12 +378,12 @@ class OIDCTokenCryptoTest extends OIDCTestCase
     }
 
     /**
-     * Test decrypt_if_needed rejects malformed v2 prefix.
+     * Test decrypt_if_needed rejects malformed v3 prefix.
      */
-    public function testDecryptIfNeededRejectsMalformedV2Prefix(): void
+    public function testDecryptIfNeededRejectsMalformedV3Prefix(): void
     {
         // Missing colon
-        $result1 = OIDC_Token_Crypto::decrypt_if_needed('enc:v2' . base64_encode('data'));
+        $result1 = OIDC_Token_Crypto::decrypt_if_needed('enc:v3' . base64_encode('data'));
         $this->assertInstanceOf(WP_Error::class, $result1);
 
         // Wrong version
@@ -397,24 +392,24 @@ class OIDCTokenCryptoTest extends OIDCTestCase
     }
 
     /**
-     * Test v2 decryption with corrupted nonce doesn't return original plaintext.
+     * Test v3 decryption with corrupted nonce doesn't return original plaintext.
      *
      * When the nonce is corrupted, AEAD authentication should fail.
      * The result should either be a WP_Error or not match the original plaintext.
      */
-    public function testV2DecryptionWithCorruptedNonceDoesNotReturnOriginal(): void
+    public function testV3DecryptionWithCorruptedNonceDoesNotReturnOriginal(): void
     {
         $plaintext = 'test-token-with-content';
         $encrypted = OIDC_Token_Crypto::encrypt($plaintext);
 
         // Decode, corrupt nonce by XORing with non-zero values, re-encode
-        $payload = base64_decode(substr($encrypted, strlen('enc:v2:')), true);
+        $payload = base64_decode(substr($encrypted, strlen('enc:v3:')), true);
         $nonce = substr($payload, 0, 12);
         $ciphertext = substr($payload, 12);
         // XOR nonce with 0xFF to ensure corruption
         $corruptedNonce = $nonce ^ str_repeat("\xFF", 12);
         $corruptedPayload = $corruptedNonce . $ciphertext;
-        $corruptedToken = 'enc:v2:' . base64_encode($corruptedPayload);
+        $corruptedToken = 'enc:v3:' . base64_encode($corruptedPayload);
 
         $result = OIDC_Token_Crypto::decrypt_if_needed($corruptedToken);
 
@@ -428,21 +423,21 @@ class OIDCTokenCryptoTest extends OIDCTestCase
     }
 
     /**
-     * Test v2 decryption with corrupted ciphertext doesn't return original plaintext.
+     * Test v3 decryption with corrupted ciphertext doesn't return original plaintext.
      *
      * When the ciphertext is corrupted, AEAD authentication should fail.
      * The result should either be a WP_Error or not match the original plaintext.
      */
-    public function testV2DecryptionWithCorruptedCiphertextDoesNotReturnOriginal(): void
+    public function testV3DecryptionWithCorruptedCiphertextDoesNotReturnOriginal(): void
     {
         $plaintext = 'test-token-with-content';
         $encrypted = OIDC_Token_Crypto::encrypt($plaintext);
 
         // Decode, corrupt ciphertext (after nonce), re-encode
-        $payload = base64_decode(substr($encrypted, strlen('enc:v2:')), true);
+        $payload = base64_decode(substr($encrypted, strlen('enc:v3:')), true);
         $nonce = substr($payload, 0, 12);
         $corruptedPayload = $nonce . str_repeat("\xFF", strlen($payload) - 12);
-        $corruptedToken = 'enc:v2:' . base64_encode($corruptedPayload);
+        $corruptedToken = 'enc:v3:' . base64_encode($corruptedPayload);
 
         $result = OIDC_Token_Crypto::decrypt_if_needed($corruptedToken);
 
@@ -483,22 +478,22 @@ class OIDCTokenCryptoTest extends OIDCTestCase
 
         // If Sodium were unavailable, encrypt would return this error
         // This documents the expected behavior
-        $this->assertSame('enc:v2:', OIDC_Token_Crypto::PREFIX_V2);
+        $this->assertSame('enc:v3:', OIDC_Token_Crypto::PREFIX_V3);
     }
 
     /**
-     * Test v2 token with exact minimum length (nonce + tag only).
+     * Test v3 token with exact minimum length (nonce + tag only).
      *
      * A 28-byte payload (12 nonce + 16 tag with empty ciphertext) passes the
      * length check. Decryption will fail authentication since the tag is invalid.
      */
-    public function testV2TokenWithExactMinimumLengthFailsDecryption(): void
+    public function testV3TokenWithExactMinimumLengthFailsDecryption(): void
     {
         // 12 bytes nonce + 16 bytes tag = 28 bytes minimum, empty ciphertext
         $minPayload = str_repeat('x', 28);
-        $v2Token = 'enc:v2:' . base64_encode($minPayload);
+        $v3Token = 'enc:v3:' . base64_encode($minPayload);
 
-        $result = OIDC_Token_Crypto::decrypt_if_needed($v2Token);
+        $result = OIDC_Token_Crypto::decrypt_if_needed($v3Token);
 
         // Should either fail (WP_Error) or return something that's not useful
         // because the random tag bytes won't authenticate properly
@@ -512,15 +507,15 @@ class OIDCTokenCryptoTest extends OIDCTestCase
     }
 
     /**
-     * Test v2 payload with only nonce (too short).
+     * Test v3 payload with only nonce (too short).
      */
-    public function testV2PayloadWithOnlyNonceTooShort(): void
+    public function testV3PayloadWithOnlyNonceTooShort(): void
     {
         // Only 12 bytes (nonce only)
         $shortPayload = str_repeat('x', 12);
-        $v2Token = 'enc:v2:' . base64_encode($shortPayload);
+        $v3Token = 'enc:v3:' . base64_encode($shortPayload);
 
-        $result = OIDC_Token_Crypto::decrypt_if_needed($v2Token);
+        $result = OIDC_Token_Crypto::decrypt_if_needed($v3Token);
 
         $this->assertInstanceOf(WP_Error::class, $result);
         $this->assertSame('oidc_decryption_failed', $result->get_error_code());
@@ -538,4 +533,34 @@ class OIDCTokenCryptoTest extends OIDCTestCase
         $this->assertStringContainsString('log in again', $result->get_error_message());
     }
 
+
+    /**
+     * Test the key only ever comes from a scheme backed by wp-config.php.
+     *
+     * Regression test for #105: for any other scheme name, wp_salt() returns a
+     * key that WordPress keeps in the database, next to the tokens.
+     */
+    public function testKeyUsesDocumentedSaltScheme(): void
+    {
+        $schemes = [];
+        Functions\when('wp_salt')->alias(function ($scheme = 'auth') use (&$schemes) {
+            $schemes[] = $scheme;
+            return 'test-salt-value-for-unit-testing';
+        });
+
+        OIDC_Token_Crypto::decrypt_if_needed(OIDC_Token_Crypto::encrypt('test-token'));
+
+        $this->assertSame(['auth'], array_values(array_unique($schemes)));
+    }
+
+    /**
+     * Test v2 tokens, whose key was stored in the database, are rejected.
+     */
+    public function testDecryptIfNeededRejectsV2Tokens(): void
+    {
+        $result = OIDC_Token_Crypto::decrypt_if_needed('enc:v2:' . base64_encode(str_repeat('x', 40)));
+
+        $this->assertInstanceOf(WP_Error::class, $result);
+        $this->assertSame('oidc_plaintext_token_rejected', $result->get_error_code());
+    }
 }

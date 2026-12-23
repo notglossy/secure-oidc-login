@@ -73,9 +73,9 @@ class OIDCTokenManagerTest extends OIDCTestCase
         $this->assertArrayHasKey('oidc_refresh_token_hash', $stored_meta);
 
         // Verify tokens are encrypted (prefixed)
-        $this->assertStringStartsWith('enc:v2:', $stored_meta['oidc_access_token']);
-        $this->assertStringStartsWith('enc:v2:', $stored_meta['oidc_id_token']);
-        $this->assertStringStartsWith('enc:v2:', $stored_meta['oidc_refresh_token']);
+        $this->assertStringStartsWith('enc:v3:', $stored_meta['oidc_access_token']);
+        $this->assertStringStartsWith('enc:v3:', $stored_meta['oidc_id_token']);
+        $this->assertStringStartsWith('enc:v3:', $stored_meta['oidc_refresh_token']);
     }
 
     /**
@@ -329,7 +329,7 @@ class OIDCTokenManagerTest extends OIDCTestCase
      */
     public function testHasRefreshTokenReturnsTrue(): void
     {
-        Functions\when('get_user_meta')->justReturn('enc:v2:encrypted-data');
+        Functions\when('get_user_meta')->justReturn('enc:v3:encrypted-data');
 
         $result = $this->manager->has_refresh_token(123);
 
@@ -370,6 +370,42 @@ class OIDCTokenManagerTest extends OIDCTestCase
         $this->assertContains('oidc_refresh_token', $deleted_keys);
         $this->assertContains('oidc_token_expires_at', $deleted_keys);
         $this->assertContains('oidc_refresh_token_hash', $deleted_keys);
+    }
+
+    /**
+     * Test clear_all_tokens removes the same meta as clear_tokens, for every user.
+     */
+    public function testClearAllTokensRemovesAllMetaForEveryUser(): void
+    {
+        $per_user = [];
+        $for_all = [];
+        Functions\when('delete_user_meta')->alias(function ($uid, $key) use (&$per_user) {
+            $per_user[] = $key;
+            return true;
+        });
+        Functions\when('delete_metadata')->alias(function ($type, $id, $key, $value, $all) use (&$for_all) {
+            $this->assertSame(['user', 0, true], [$type, $id, $all]);
+            $for_all[] = $key;
+            return true;
+        });
+
+        $this->manager->clear_tokens(123);
+        $this->assertTrue($this->manager->clear_all_tokens());
+
+        $this->assertSame($per_user, $for_all);
+    }
+
+    /**
+     * Test clear_all_tokens tells a database error from having nothing to delete.
+     */
+    public function testClearAllTokensReportsDatabaseErrors(): void
+    {
+        $GLOBALS['wpdb'] = new \wpdb();
+        Functions\when('delete_metadata')->justReturn(false);
+        $this->assertTrue($this->manager->clear_all_tokens());
+
+        $GLOBALS['wpdb']->last_error = 'server has gone away';
+        $this->assertFalse($this->manager->clear_all_tokens());
     }
 
     /**
@@ -454,7 +490,7 @@ class OIDCTokenManagerTest extends OIDCTestCase
     {
         $user_id = 123;
         // Malformed encrypted token that will fail decryption
-        $malformed = 'enc:v2:' . base64_encode('short');
+        $malformed = 'enc:v3:' . base64_encode('short');
 
         Functions\when('get_user_meta')->alias(function ($uid, $key, $single) use ($user_id, $malformed) {
             if ($uid === $user_id && $key === 'oidc_access_token' && $single) {
@@ -476,7 +512,7 @@ class OIDCTokenManagerTest extends OIDCTestCase
     {
         $user_id = 123;
         // Malformed encrypted token that will fail decryption
-        $malformed = 'enc:v2:' . base64_encode('short');
+        $malformed = 'enc:v3:' . base64_encode('short');
 
         Functions\when('get_user_meta')->alias(function ($uid, $key, $single) use ($user_id, $malformed) {
             if ($uid === $user_id && $key === 'oidc_refresh_token' && $single) {
@@ -498,7 +534,7 @@ class OIDCTokenManagerTest extends OIDCTestCase
     {
         $user_id = 123;
         // Malformed encrypted token that will fail decryption
-        $malformed = 'enc:v2:' . base64_encode('short');
+        $malformed = 'enc:v3:' . base64_encode('short');
 
         Functions\when('get_user_meta')->alias(function ($uid, $key, $single) use ($user_id, $malformed) {
             if ($uid === $user_id && $key === 'oidc_id_token' && $single) {
@@ -694,7 +730,7 @@ class OIDCTokenManagerTest extends OIDCTestCase
         $user_id = 123;
 
         // Test with completely invalid encrypted data
-        $invalid_data = 'enc:v2:' . base64_encode('x'); // Too short to be valid
+        $invalid_data = 'enc:v3:' . base64_encode('x'); // Too short to be valid
 
         Functions\when('get_user_meta')->alias(function ($uid, $key, $single) use ($user_id, $invalid_data) {
             if ($uid === $user_id && $single) {

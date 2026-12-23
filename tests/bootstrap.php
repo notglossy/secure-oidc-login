@@ -67,10 +67,16 @@ if (!class_exists('wpdb')) {
     class wpdb
     {
         public $options = 'wp_options';
+        public $usermeta = 'wp_usermeta';
         public $queries = [];
         public $last_args = [];
         public function esc_like($s) { return addcslashes($s, '_%'); }
         public function prepare($q, ...$a) { $this->last_args = $a; return $q; }
+        public $var = null;
+        public function get_var($q) { $this->queries[] = $q; return $this->var; }
+        public $col = [];
+        public $last_error = '';
+        public function get_col($q) { $this->queries[] = $q; return $this->col; }
         public function query($q) { $this->queries[] = $q; return 1; }
     }
 }
@@ -95,3 +101,4 @@ require_once dirname(__DIR__) . '/includes/class-oidc-rate-limiter.php';
 require_once dirname(__DIR__) . '/includes/class-oidc-token-manager.php';
 require_once dirname(__DIR__) . '/includes/class-oidc-token-refresh.php';
 require_once dirname(__DIR__) . '/includes/class-oidc-backchannel-logout.php';
+require_once dirname(__DIR__) . '/includes/class-oidc-native-login-guard.php';

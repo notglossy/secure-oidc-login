@@ -26,6 +26,7 @@ class OIDC_Admin {
 		add_action( 'admin_menu', array( $this, 'add_admin_menu' ) );
 		add_action( 'admin_init', array( $this, 'register_settings' ) );
 		add_action( 'admin_post_secure_oidc_delete_credentials', array( $this, 'handle_credential_deletion' ) );
+		add_action( 'admin_post_secure_oidc_reset_identity_links', array( $this, 'handle_identity_link_reset' ) );
 		add_action( 'admin_notices', array( $this, 'admin_notices' ) );
 		add_action( 'admin_enqueue_scripts', array( $this, 'enqueue_admin_scripts' ) );
 		add_action( 'update_option_secure_oidc_login_settings', array( $this, 'invalidate_settings_cache' ), 10, 0 );
@@ -104,6 +105,107 @@ class OIDC_Admin {
 		// Redirect back to settings page
 		wp_safe_redirect( admin_url( 'options-general.php?page=secure-oidc-login' ) );
 		exit;
+	}
+
+	/**
+	 * Check if the current user may reset identity links.
+	 *
+	 * SECURITY: User meta is shared across a multisite network. A site
+	 * administrator who could reset links there could unlink a super admin and
+	 * then claim that account through their own identity provider.
+	 *
+	 * @return bool True if the user may reset identity links.
+	 */
+	private function can_reset_identity_links(): bool {
+		return current_user_can( is_multisite() ? 'manage_network_options' : 'manage_options' );
+	}
+
+	/**
+	 * Handle the identity link reset form submission.
+	 *
+	 * Signs out every linked account except the current one, then removes the
+	 * link between each account and its OIDC identity, so accounts can be linked
+	 * again after changing identity provider.
+	 * This is called via admin-post.php action handler.
+	 */
+	public function handle_identity_link_reset(): void {
+		if ( ! $this->can_reset_identity_links() ) {
+			wp_die( esc_html__( 'You do not have permission to perform this action.', 'secure-oidc-login' ) );
+		}
+
+		if ( ! isset( $_POST['_wpnonce'] ) ||
+			! wp_verify_nonce( sanitize_text_field( wp_unslash( $_POST['_wpnonce'] ) ), 'secure_oidc_reset_identity_links' ) ) {
+			wp_die( esc_html__( 'Security verification failed. Please try again.', 'secure-oidc-login' ) );
+		}
+
+		$count = $this->reset_identity_links();
+
+		error_log(
+			false === $count
+				? sprintf( '[Secure OIDC Login] Identity link reset failed (requested by user_id: %d)', get_current_user_id() )
+				: sprintf( '[Secure OIDC Login] Identity links reset for %d account(s) by user_id: %d', $count, get_current_user_id() )
+		);
+
+		// Store the outcome in a transient for display after redirect
+		set_transient( 'secure_oidc_identity_links_reset', array( 'count' => $count ), 30 );
+
+		wp_safe_redirect( admin_url( 'options-general.php?page=secure-oidc-login' ) );
+		exit;
+	}
+
+	/**
+	 * Sign out every linked account except the current one, then unlink them all.
+	 *
+	 * Stored tokens are cleared for everyone, the current user included, because a
+	 * refresh at the new provider would fail and sign them out part-way through.
+	 * Tracked IdP session IDs are cleared because they belong to the old provider.
+	 *
+	 * @return int|false Number of accounts that were linked, or false on failure.
+	 */
+	private function reset_identity_links(): int|false {
+		// Sign out first: a back-channel logout can no longer find these users once
+		// they are unlinked, and an interrupted reset can simply be run again.
+		$user_ids = OIDC_User_Index::get_linked_user_ids();
+
+		if ( false === $user_ids ) {
+			return false;
+		}
+
+		$this->destroy_other_users_sessions( $user_ids );
+
+		if ( ! ( new OIDC_Token_Manager() )->clear_all_tokens()
+			|| ! OIDC_User_Index::delete_for_all_users( OIDC_Backchannel_Logout::SID_HASH_META_KEY ) ) {
+			return false;
+		}
+
+		// SECURITY: Signing out many users takes seconds, and someone can sign in
+		// meanwhile. Read the list again and repeat the sign-out after unlinking, so
+		// that session does not outlive its link.
+		$user_ids = OIDC_User_Index::get_linked_user_ids();
+
+		if ( false === $user_ids ) {
+			return false;
+		}
+
+		$count = OIDC_User_Index::unlink_all_users();
+
+		$this->destroy_other_users_sessions( $user_ids );
+
+		return $count;
+	}
+
+	/**
+	 * Destroy all sessions of the given users, except the current user's.
+	 *
+	 * The current user stays signed in so they can finish changing provider.
+	 *
+	 * @param array<int, int> $user_ids The WordPress user IDs.
+	 * @return void
+	 */
+	private function destroy_other_users_sessions( array $user_ids ): void {
+		foreach ( array_diff( $user_ids, array( get_current_user_id() ) ) as $user_id ) {
+			WP_Session_Tokens::get_instance( $user_id )->destroy_all();
+		}
 	}
 
 	/**
@@ -985,7 +1087,42 @@ class OIDC_Admin {
 				submit_button();
 				?>
 			</form>
+
+			<?php $this->render_identity_links_section(); ?>
 		</div>
+		<?php
+	}
+
+	/**
+	 * Render the section for resetting identity links.
+	 *
+	 * This is a separate form because it posts to admin-post.php, and must not
+	 * be nested inside the settings form.
+	 */
+	private function render_identity_links_section(): void {
+		if ( ! $this->can_reset_identity_links() ) {
+			return;
+		}
+
+		$count   = OIDC_User_Index::count_linked_users();
+		$confirm = __( 'Reset all identity links? This cannot be undone. Everyone who is linked will be signed out, except you. Each account will be linked to whoever next signs in with its email address. Users whose email at the identity provider differs from their WordPress email will not get their existing account back automatically.', 'secure-oidc-login' );
+		?>
+		<h2><?php esc_html_e( 'Identity Links', 'secure-oidc-login' ); ?></h2>
+		<p><?php esc_html_e( 'Each WordPress account is linked to one identity at your identity provider. When you change provider or its issuer URL, reset the links and then save the new settings before you sign out. Otherwise existing users, including you, may not be able to sign in with SSO.', 'secure-oidc-login' ); ?></p>
+		<p>
+			<?php
+			printf(
+				/* translators: %s: number of linked accounts */
+				esc_html__( 'Linked accounts: %s', 'secure-oidc-login' ),
+				'<strong>' . esc_html( false === $count ? '?' : number_format_i18n( $count ) ) . '</strong>'
+			);
+			?>
+		</p>
+		<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
+			<input type="hidden" name="action" value="secure_oidc_reset_identity_links">
+			<?php wp_nonce_field( 'secure_oidc_reset_identity_links' ); ?>
+			<input type="submit" class="button button-secondary" value="<?php esc_attr_e( 'Reset Identity Links', 'secure-oidc-login' ); ?>" onclick="return confirm('<?php echo esc_js( $confirm ); ?>');"<?php echo 0 === $count ? ' disabled' : ''; ?>>
+		</form>
 		<?php
 	}
 
@@ -1432,6 +1569,30 @@ class OIDC_Admin {
 			?>
 			<div class="notice notice-success is-dismissible">
 				<p><?php esc_html_e( 'Client credentials have been removed from the database.', 'secure-oidc-login' ); ?></p>
+			</div>
+			<?php
+		}
+
+		// Show the outcome if identity links were just reset
+		$link_reset = get_transient( 'secure_oidc_identity_links_reset' );
+		if ( is_array( $link_reset ) && isset( $link_reset['count'] ) ) {
+			delete_transient( 'secure_oidc_identity_links_reset' );
+			$reset_failed = false === $link_reset['count'];
+			?>
+			<div class="notice <?php echo $reset_failed ? 'notice-error' : 'notice-success'; ?> is-dismissible">
+				<p>
+					<?php
+					if ( $reset_failed ) {
+						esc_html_e( 'Identity links could not be reset. Please try again.', 'secure-oidc-login' );
+					} else {
+						printf(
+							/* translators: %s: number of accounts */
+							esc_html__( 'Identity links reset and users signed out. Accounts affected: %s', 'secure-oidc-login' ),
+							esc_html( number_format_i18n( $link_reset['count'] ) )
+						);
+					}
+					?>
+				</p>
 			</div>
 			<?php
 		}

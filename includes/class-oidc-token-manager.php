@@ -301,6 +301,29 @@ class OIDC_Token_Manager {
 	}
 
 	/**
+	 * Clear all OIDC tokens for every user.
+	 *
+	 * @return bool False if any of the tokens could not be deleted.
+	 */
+	public function clear_all_tokens(): bool {
+		$keys = array(
+			self::META_ACCESS_TOKEN,
+			self::META_ID_TOKEN,
+			self::META_REFRESH_TOKEN,
+			self::META_EXPIRES_AT,
+			self::META_REFRESH_TOKEN_HASH,
+		);
+
+		foreach ( $keys as $key ) {
+			if ( ! OIDC_User_Index::delete_for_all_users( $key ) ) {
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	/**
 	 * Generate a hash of a token for comparison/storage.
 	 *
 	 * Uses SHA-256 for fast, secure hashing suitable for comparison.

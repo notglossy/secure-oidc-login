@@ -133,7 +133,7 @@ class OIDC_Backchannel_Logout {
 			return $claims;
 		}
 
-		$sub_user = ! empty( $claims['sub'] ) ? $this->get_user_by_subject( (string) $claims['sub'] ) : null;
+		$sub_user = ! empty( $claims['sub'] ) ? OIDC_User_Index::find_user_by_subject( (string) $claims['sub'], (string) ( $claims['iss'] ?? '' ) ) : null;
 		$sid_user = ! empty( $claims['sid'] ) ? $this->get_user_by_sid( (string) $claims['sid'] ) : null;
 
 		// SECURITY: If both identifiers are present they must agree; a token whose
@@ -196,19 +196,6 @@ class OIDC_Backchannel_Logout {
 				}
 			}
 		}
-	}
-
-	/**
-	 * Find a WordPress user by their OIDC subject identifier.
-	 *
-	 * Delegates to OIDC_User_Index so the lookup is served by the wp_usermeta
-	 * meta_key index instead of a meta_value scan.
-	 *
-	 * @param string $subject The sub claim value.
-	 * @return WP_User|null User object or null if not found.
-	 */
-	private function get_user_by_subject( string $subject ): ?WP_User {
-		return OIDC_User_Index::find_user_by_subject( $subject );
 	}
 
 	/**
