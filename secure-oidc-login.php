@@ -763,20 +763,6 @@ class Secure_OIDC_Login {
 	 * validates the ID token, retrieves user info, and logs the user into WordPress.
 	 */
 	public function handle_callback(): void {
-		// SECURITY: Check rate limit to prevent callback flooding and DoS attacks
-		if ( $this->rate_limiter->is_rate_limited( 'callback' ) ) {
-			$expiry = $this->rate_limiter->get_lockout_expiry( 'callback' );
-			if ( false !== $expiry ) {
-				$this->redirect_rate_limited( $expiry - time() );
-			} else {
-				$this->handle_error( 'rate_limited' );
-			}
-			return;
-		}
-
-		// Record this callback attempt
-		$this->rate_limiter->record_attempt( 'callback' );
-
 		// SECURITY: This callback arrives as a top-level redirect from the IdP, so it is
 		// authenticated by the `state` parameter bound to an HttpOnly cookie (validated via
 		// OIDC_State_Binding::is_valid() below), per OIDC Core 3.1.2.7 — WP nonces do not apply
@@ -821,6 +807,22 @@ class Secure_OIDC_Login {
 
 		delete_transient( 'oidc_state_' . $state );
 		$this->clear_state_cookie();
+
+		// Only browser-bound callbacks may spend the shared IP's attempt budget.
+		if ( $this->rate_limiter->is_rate_limited( 'callback' ) ) {
+			delete_transient( 'oidc_nonce_' . $state );
+			delete_transient( 'oidc_code_verifier_' . $state );
+
+			$expiry = $this->rate_limiter->get_lockout_expiry( 'callback' );
+			if ( false !== $expiry ) {
+				$this->redirect_rate_limited( $expiry - time() );
+			} else {
+				$this->handle_error( 'rate_limited' );
+			}
+			return;
+		}
+
+		$this->rate_limiter->record_attempt( 'callback' );
 
 		$options = self::load_settings();
 

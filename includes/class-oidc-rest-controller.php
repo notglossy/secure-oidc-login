@@ -113,13 +113,6 @@ class OIDC_REST_Controller extends WP_REST_Controller {
 	 * @return WP_REST_Response The logout response.
 	 */
 	public function backchannel_logout( WP_REST_Request $request ): WP_REST_Response {
-		// SECURITY: Rate limit to blunt brute-force attempts against token validation.
-		// 400 (not 429) keeps the response within the status codes defined by OIDC
-		// Back-Channel Logout 1.0 Section 2.8, which strictly conforming IdPs expect.
-		if ( $this->rate_limiter->is_rate_limited( 'backchannel_logout' ) ) {
-			return $this->backchannel_response( array( 'error' => 'invalid_request' ), 400 );
-		}
-
 		// The SECURE_OIDC_ENABLE_BACKCHANNEL_LOGOUT environment variable overrides the
 		// stored setting when set to a recognized boolean value; unrecognized values
 		// fall back to the stored setting (with a logged warning) instead of silently
@@ -139,28 +132,26 @@ class OIDC_REST_Controller extends WP_REST_Controller {
 		}
 
 		$logout_token = $request->get_param( 'logout_token' );
-		if ( ! is_string( $logout_token ) || '' === $logout_token ) {
-			$this->rate_limiter->record_attempt( 'backchannel_logout' );
-			return $this->backchannel_response( array( 'error' => 'invalid_request' ), 400 );
-		}
-
-		$result = $this->get_backchannel_handler()->handle_logout_token( $logout_token );
-
-		if ( is_wp_error( $result ) ) {
-			// SECURITY: Only invalid tokens accumulate toward the rate limit. Valid
-			// tokens are not counted, so an IdP performing bulk revocation (admin
-			// force-logout, incident response) cannot self-throttle and leave
-			// sessions alive past IdP revocation. Infrastructure failures fetching the
-			// JWKS are also not counted: they are not attacker-controlled and would
-			// lock out valid revocations during a provider outage.
-			if ( 'jwks_fetch' !== $result->get_error_code() ) {
-				$this->rate_limiter->record_attempt( 'backchannel_logout' );
+		// An IdP can share an IP with an attacker behind a proxy. Always verify
+		// submitted tokens before consulting that IP's invalid-attempt counter.
+		if ( is_string( $logout_token ) && '' !== $logout_token ) {
+			$result = $this->get_backchannel_handler()->handle_logout_token( $logout_token );
+			if ( ! is_wp_error( $result ) ) {
+				// Successful logout, including when no matching session exists.
+				return $this->backchannel_response( null, 200 );
 			}
-			return $this->backchannel_response( array( 'error' => 'invalid_request' ), 400 );
+
+			// A provider key-fetch failure is not evidence of an invalid token.
+			if ( 'jwks_fetch' === $result->get_error_code() ) {
+				return $this->backchannel_response( array( 'error' => 'invalid_request' ), 400 );
+			}
 		}
 
-		// Successful logout (or validly-signed token with nothing to log out).
-		return $this->backchannel_response( null, 200 );
+		// Limit counter writes for missing or invalid tokens, never revocations.
+		if ( ! $this->rate_limiter->is_rate_limited( 'backchannel_logout' ) ) {
+			$this->rate_limiter->record_attempt( 'backchannel_logout' );
+		}
+		return $this->backchannel_response( array( 'error' => 'invalid_request' ), 400 );
 	}
 
 	/**

@@ -67,7 +67,7 @@ class OIDC_Rate_Limiter {
 	 *
 	 * Defaults:
 	 * - 10 attempts per 5 minutes (similar to typical login rate limits)
-	 * - 15 minute lockout after exceeding limit
+	 * - 15 minute lockout after exceeding limit, except for login starts
 	 *
 	 * Can be configured via environment variables:
 	 * - SECURE_OIDC_RATE_LIMIT_ATTEMPTS (1-100)
@@ -97,10 +97,8 @@ class OIDC_Rate_Limiter {
 	public function is_rate_limited( string $action ): bool {
 		$ip_address = $this->get_client_ip();
 
-		// Check if IP is currently locked out
-		$lockout_key = $this->get_lockout_key( $action, $ip_address );
-		if ( get_transient( $lockout_key ) ) {
-			// Still locked out
+		// Login starts are limited only within their original window, even after an upgrade.
+		if ( 'login' !== $action && get_transient( $this->get_lockout_key( $action, $ip_address ) ) ) {
 			$this->log_rate_limit_event( $action, $ip_address, 'blocked_during_lockout' );
 			return true;
 		}
@@ -114,6 +112,11 @@ class OIDC_Rate_Limiter {
 		}
 
 		if ( $state['count'] >= $this->max_attempts ) {
+			if ( 'login' === $action ) {
+				$this->log_rate_limit_event( $action, $ip_address, 'window_exhausted', $state['count'] );
+				return true;
+			}
+
 			// Exceeded max attempts - initiate lockout
 			$this->lockout( $action, $ip_address );
 			$this->log_rate_limit_event( $action, $ip_address, 'lockout_initiated', $state['count'] );
@@ -225,6 +228,88 @@ class OIDC_Rate_Limiter {
 	}
 
 	/**
+	 * Read a proxy setting, giving explicit wp-config.php values precedence.
+	 *
+	 * @param string $name          Configuration key.
+	 * @param mixed  $default_value Value when unset.
+	 * @return mixed
+	 */
+	private static function proxy_setting( string $name, mixed $default_value ): mixed {
+		if ( defined( $name ) ) {
+			return constant( $name );
+		}
+
+		$value = getenv( $name );
+		return false === $value ? $default_value : $value;
+	}
+
+	/**
+	 * Warn once per hour about invalid proxy configuration, never its value.
+	 *
+	 * @param string $setting Name of the invalid setting.
+	 */
+	private static function warn_invalid_proxy_setting( string $setting ): void {
+		if ( false === get_transient( 'oidc_proxy_config_warning' ) ) {
+			error_log( '[Secure OIDC Login] Invalid ' . $setting . ' configuration; ignoring proxy headers for rate limiting and falling back to REMOTE_ADDR.' );
+			set_transient( 'oidc_proxy_config_warning', 1, HOUR_IN_SECONDS );
+		}
+	}
+
+	/**
+	 * Resolve only the header the trusted proxy is configured to set.
+	 *
+	 * @return string|null Valid client IP, or null to use the direct peer.
+	 */
+	private function get_proxy_ip(): ?string {
+		$name   = self::proxy_setting( 'SECURE_OIDC_PROXY_HEADER', 'X-Forwarded-For' );
+		$header = match ( is_string( $name ) ? strtolower( trim( $name ) ) : '' ) {
+			'x-forwarded-for' => 'HTTP_X_FORWARDED_FOR',
+			'x-real-ip'       => 'HTTP_X_REAL_IP',
+			'client-ip'       => 'HTTP_CLIENT_IP',
+			default           => null,
+		};
+		if ( null === $header ) {
+			self::warn_invalid_proxy_setting( 'SECURE_OIDC_PROXY_HEADER' );
+			return null;
+		}
+
+		// Validate configuration independently of any client-supplied header.
+		$count = null;
+		if ( 'HTTP_X_FORWARDED_FOR' === $header ) {
+			$raw   = self::proxy_setting( 'SECURE_OIDC_TRUSTED_PROXY_COUNT', 1 );
+			$count = is_int( $raw ) || is_string( $raw ) ? filter_var( $raw, FILTER_VALIDATE_INT ) : false;
+			if ( false === $count || $count < 1 ) {
+				self::warn_invalid_proxy_setting( 'SECURE_OIDC_TRUSTED_PROXY_COUNT' );
+				return null;
+			}
+		}
+
+		if ( ! isset( $_SERVER[ $header ] ) || ! is_string( $_SERVER[ $header ] ) ) {
+			return null;
+		}
+
+		// Validate exact IP literals below; text sanitization could remove delimiters or repair invalid input.
+		$value = wp_unslash( $_SERVER[ $header ] ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
+		if ( null === $count ) {
+			$ip = filter_var( trim( $value, " \t" ), FILTER_VALIDATE_IP );
+			return false === $ip ? null : $ip;
+		}
+
+		// Each trusted hop appends its peer. Never walk into the client-supplied prefix.
+		$chain = explode( ',', $value );
+		if ( count( $chain ) < $count ) {
+			return null;
+		}
+		for ( $hop = 0; $hop < $count; ++$hop ) {
+			$ip = trim( array_pop( $chain ), " \t" );
+			if ( ! filter_var( $ip, FILTER_VALIDATE_IP ) ) {
+				return null;
+			}
+		}
+		return $ip;
+	}
+
+	/**
 	 * Get the client IP address.
 	 *
 	 * SECURITY: Checks for proxied requests but validates headers to prevent spoofing.
@@ -246,32 +331,8 @@ class OIDC_Rate_Limiter {
 			}
 		}
 
-		// Check for proxy headers (only if behind trusted proxy)
-		// WordPress VIP and other hosting providers set this
-		$trust_proxy = ( defined( 'SECURE_OIDC_TRUST_PROXY_HEADERS' ) && SECURE_OIDC_TRUST_PROXY_HEADERS )
-			|| filter_var( getenv( 'SECURE_OIDC_TRUST_PROXY_HEADERS' ), FILTER_VALIDATE_BOOLEAN );
-
-		if ( $trust_proxy ) {
-			// Check common proxy headers in order of preference
-			$proxy_headers = array(
-				'HTTP_X_REAL_IP',
-				'HTTP_X_FORWARDED_FOR',
-				'HTTP_CLIENT_IP',
-			);
-
-			foreach ( $proxy_headers as $header ) {
-				if ( ! empty( $_SERVER[ $header ] ) ) {
-					// X-Forwarded-For can contain multiple IPs, take the first (client IP)
-					$forwarded_ips = explode( ',', sanitize_text_field( wp_unslash( $_SERVER[ $header ] ) ) );
-					$forwarded_ip  = trim( $forwarded_ips[0] );
-
-					// Validate it's a real IP address
-					if ( filter_var( $forwarded_ip, FILTER_VALIDATE_IP ) ) {
-						$ip = $forwarded_ip;
-						break;
-					}
-				}
-			}
+		if ( filter_var( self::proxy_setting( 'SECURE_OIDC_TRUST_PROXY_HEADERS', false ), FILTER_VALIDATE_BOOLEAN ) ) {
+			$ip = $this->get_proxy_ip() ?? $ip;
 		}
 
 		// Fallback if no valid IP found
@@ -369,11 +430,8 @@ class OIDC_Rate_Limiter {
 	 * @return int Remaining attempts (0 if locked out).
 	 */
 	public function get_remaining_attempts( string $action ): int {
-		$ip_address  = $this->get_client_ip();
-		$lockout_key = $this->get_lockout_key( $action, $ip_address );
-
-		// Check lockout first
-		if ( get_transient( $lockout_key ) ) {
+		$ip_address = $this->get_client_ip();
+		if ( 'login' !== $action && get_transient( $this->get_lockout_key( $action, $ip_address ) ) ) {
 			return 0;
 		}
 
@@ -393,7 +451,14 @@ class OIDC_Rate_Limiter {
 	 * @return int|false Timestamp when lockout expires, or false if not locked out.
 	 */
 	public function get_lockout_expiry( string $action ) {
-		$ip_address   = $this->get_client_ip();
+		$ip_address = $this->get_client_ip();
+		if ( 'login' === $action ) {
+			$state = $this->get_attempt_state( $action, $ip_address );
+			return null !== $state && $state['count'] >= $this->max_attempts
+				? $state['started'] + $this->time_window
+				: false;
+		}
+
 		$lockout_key  = $this->get_lockout_key( $action, $ip_address );
 		$lockout_time = get_transient( $lockout_key );
 

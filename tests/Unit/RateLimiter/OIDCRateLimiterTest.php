@@ -27,6 +27,8 @@ class OIDCRateLimiterTest extends OIDCTestCase
      */
     private $limiter;
 
+    private array $savedServer;
+
     /**
      * Transient storage for testing.
      *
@@ -88,9 +90,17 @@ class OIDCRateLimiterTest extends OIDCTestCase
         Functions\when('getenv')->justReturn(false);
 
         // Mock $_SERVER
+        $this->savedServer = $_SERVER;
+        unset($_SERVER['HTTP_X_REAL_IP'], $_SERVER['HTTP_X_FORWARDED_FOR'], $_SERVER['HTTP_CLIENT_IP']);
         $_SERVER['REMOTE_ADDR'] = '192.168.1.100';
 
         $this->limiter = new OIDC_Rate_Limiter();
+    }
+
+    protected function tearDown(): void
+    {
+        $_SERVER = $this->savedServer;
+        parent::tearDown();
     }
 
     /**
@@ -385,119 +395,206 @@ class OIDCRateLimiterTest extends OIDCTestCase
         $this->assertFalse($this->limiter->is_rate_limited('action2'));
     }
 
-    /**
-     * Test proxy header trust with X-Forwarded-For when enabled.
-     */
+    private function configureProxy(array $settings = []): void
+    {
+        $settings += ['SECURE_OIDC_TRUST_PROXY_HEADERS' => 'true'];
+        Functions\when('getenv')->alias(static fn($var) => $settings[$var] ?? false);
+    }
+
+    private function assertAttemptFrom(string $ip): void
+    {
+        $limiter = new OIDC_Rate_Limiter();
+        $limiter->record_attempt('test_action');
+        $hash = substr(hash('sha256', $ip . 'test-salt-value'), 0, 16);
+        $this->assertArrayHasKey('oidc_attempts_test_action_' . $hash, $this->transients);
+    }
+
     public function testProxyHeaderTrustWithXForwardedFor(): void
     {
-        Functions\when('getenv')->alias(function ($var) {
-            if ($var === 'SECURE_OIDC_TRUST_PROXY_HEADERS') {
-                return true;
-            }
-            return false;
-        });
+        $this->configureProxy();
+        $_SERVER['HTTP_X_REAL_IP'] = '198.51.100.50';
+        $_SERVER['HTTP_CLIENT_IP'] = '198.51.100.75';
+        $_SERVER['HTTP_X_FORWARDED_FOR'] = '198.51.100.1, 203.0.113.45';
 
-        if (!defined('SECURE_OIDC_TRUST_PROXY_HEADERS')) {
-            define('SECURE_OIDC_TRUST_PROXY_HEADERS', true);
-        }
-
-        $_SERVER['HTTP_X_FORWARDED_FOR'] = '203.0.113.45, 192.168.1.100';
-
-        $limiter = new OIDC_Rate_Limiter();
-
-        // Record attempts - should use the forwarded IP (203.0.113.45)
-        $limiter->record_attempt('test_action');
-
-        // Should use the forwarded IP
-        $this->assertInstanceOf(OIDC_Rate_Limiter::class, $limiter);
+        // The sole trusted proxy appended the real client after a forged prefix.
+        $this->assertAttemptFrom('203.0.113.45');
     }
 
-    /**
-     * Test proxy header trust with X-Real-IP when enabled.
-     */
     public function testProxyHeaderTrustWithXRealIP(): void
     {
-        if (!defined('SECURE_OIDC_TRUST_PROXY_HEADERS')) {
-            define('SECURE_OIDC_TRUST_PROXY_HEADERS', true);
-        }
-
-        // X-Real-IP is checked first, so it should be used
+        $this->configureProxy([
+            'SECURE_OIDC_PROXY_HEADER' => 'X-Real-IP',
+            'SECURE_OIDC_TRUSTED_PROXY_COUNT' => 'invalid',
+        ]);
         $_SERVER['HTTP_X_REAL_IP'] = '198.51.100.50';
-        unset($_SERVER['HTTP_X_FORWARDED_FOR']);
-        unset($_SERVER['HTTP_CLIENT_IP']);
-
-        $limiter = new OIDC_Rate_Limiter();
-
-        // Record attempts - should use X-Real-IP
-        $limiter->record_attempt('test_action');
-
-        $this->assertInstanceOf(OIDC_Rate_Limiter::class, $limiter);
-    }
-
-    /**
-     * Test proxy header trust with Client-IP when enabled.
-     */
-    public function testProxyHeaderTrustWithClientIP(): void
-    {
-        if (!defined('SECURE_OIDC_TRUST_PROXY_HEADERS')) {
-            define('SECURE_OIDC_TRUST_PROXY_HEADERS', true);
-        }
-
-        // Only set Client-IP
-        unset($_SERVER['HTTP_X_REAL_IP']);
-        unset($_SERVER['HTTP_X_FORWARDED_FOR']);
+        $_SERVER['HTTP_X_FORWARDED_FOR'] = '203.0.113.45';
         $_SERVER['HTTP_CLIENT_IP'] = '198.51.100.75';
 
-        $limiter = new OIDC_Rate_Limiter();
-
-        // Record attempts - should use Client-IP
-        $limiter->record_attempt('test_action');
-
-        $this->assertInstanceOf(OIDC_Rate_Limiter::class, $limiter);
+        $this->assertAttemptFrom('198.51.100.50');
+        $this->assertArrayNotHasKey('oidc_proxy_config_warning', $this->transients);
     }
 
-    /**
-     * Test proxy header with invalid IP is ignored.
-     */
+    public function testProxyHeaderTrustWithClientIP(): void
+    {
+        $this->configureProxy(['SECURE_OIDC_PROXY_HEADER' => 'Client-IP']);
+        $_SERVER['HTTP_X_REAL_IP'] = '198.51.100.50';
+        $_SERVER['HTTP_X_FORWARDED_FOR'] = '203.0.113.45';
+        $_SERVER['HTTP_CLIENT_IP'] = '198.51.100.75';
+
+        $this->assertAttemptFrom('198.51.100.75');
+    }
+
     public function testProxyHeaderWithInvalidIPIsIgnored(): void
     {
-        if (!defined('SECURE_OIDC_TRUST_PROXY_HEADERS')) {
-            define('SECURE_OIDC_TRUST_PROXY_HEADERS', true);
-        }
+        $this->configureProxy();
+        $_SERVER['HTTP_X_REAL_IP'] = '198.51.100.50';
+        $_SERVER['HTTP_CLIENT_IP'] = '198.51.100.75';
+        $_SERVER['HTTP_X_FORWARDED_FOR'] = '203.0.113.45, not-a-valid-ip';
 
-        // Set invalid IP in proxy header
-        $_SERVER['HTTP_X_FORWARDED_FOR'] = 'not-a-valid-ip, also-invalid';
-        $_SERVER['REMOTE_ADDR'] = '192.168.1.100';
-
-        $limiter = new OIDC_Rate_Limiter();
-
-        // Should fall back to REMOTE_ADDR since proxy header has invalid IP
-        $limiter->record_attempt('test_action');
-
-        $this->assertInstanceOf(OIDC_Rate_Limiter::class, $limiter);
+        $this->assertAttemptFrom('192.168.1.100');
+        $this->assertArrayNotHasKey('oidc_proxy_config_warning', $this->transients);
     }
 
-    /**
-     * Test proxy header trust via environment variable.
-     */
     public function testProxyHeaderTrustViaEnvironmentVariable(): void
     {
-        Functions\when('getenv')->alias(function ($var) {
-            if ($var === 'SECURE_OIDC_TRUST_PROXY_HEADERS') {
-                return 'true';
-            }
-            return false;
+        $this->configureProxy(['SECURE_OIDC_TRUSTED_PROXY_COUNT' => '2']);
+        $_SERVER['HTTP_X_FORWARDED_FOR'] = '198.51.100.1, 2001:db8::99, 192.168.1.10';
+
+        $this->assertAttemptFrom('2001:db8::99');
+    }
+
+    #[\PHPUnit\Framework\Attributes\RunInSeparateProcess]
+    #[\PHPUnit\Framework\Attributes\PreserveGlobalState(false)]
+    public function testProxyConstantsOverrideEnvironment(): void
+    {
+        define('SECURE_OIDC_TRUST_PROXY_HEADERS', true);
+        define('SECURE_OIDC_PROXY_HEADER', 'X-Forwarded-For');
+        define('SECURE_OIDC_TRUSTED_PROXY_COUNT', 2);
+        $this->configureProxy([
+            'SECURE_OIDC_TRUST_PROXY_HEADERS' => 'false',
+            'SECURE_OIDC_PROXY_HEADER' => 'Client-IP',
+            'SECURE_OIDC_TRUSTED_PROXY_COUNT' => '1',
+        ]);
+        $_SERVER['HTTP_CLIENT_IP'] = '198.51.100.75';
+        $_SERVER['HTTP_X_FORWARDED_FOR'] = '198.51.100.1, 203.0.113.45, 192.168.1.10';
+
+        $this->assertAttemptFrom('203.0.113.45');
+    }
+
+    public function testUntrustedHeadersCannotOverrideRemoteAddress(): void
+    {
+        $_SERVER['HTTP_X_REAL_IP'] = '198.51.100.50';
+        $_SERVER['HTTP_CLIENT_IP'] = '198.51.100.75';
+        $_SERVER['HTTP_X_FORWARDED_FOR'] = '203.0.113.45';
+
+        $this->assertAttemptFrom('192.168.1.100');
+        $this->assertArrayNotHasKey('oidc_proxy_config_warning', $this->transients);
+    }
+
+    public function testDisabledProxyTrustIgnoresInvalidConfiguration(): void
+    {
+        $this->configureProxy([
+            'SECURE_OIDC_TRUST_PROXY_HEADERS' => 'false',
+            'SECURE_OIDC_PROXY_HEADER' => 'X-Other',
+        ]);
+        $_SERVER['HTTP_X_FORWARDED_FOR'] = '203.0.113.45';
+
+        $this->assertAttemptFrom('192.168.1.100');
+        $this->assertArrayNotHasKey('oidc_proxy_config_warning', $this->transients);
+    }
+
+    public function testNonStringIncomingHeaderIsNotAConfigurationError(): void
+    {
+        $this->configureProxy();
+        $_SERVER['HTTP_X_FORWARDED_FOR'] = ['203.0.113.45'];
+
+        $this->assertAttemptFrom('192.168.1.100');
+        $this->assertArrayNotHasKey('oidc_proxy_config_warning', $this->transients);
+    }
+
+    public function testShortChainCannotFallThroughToAnotherHeader(): void
+    {
+        $this->configureProxy(['SECURE_OIDC_TRUSTED_PROXY_COUNT' => '2']);
+        $_SERVER['HTTP_X_REAL_IP'] = '198.51.100.50';
+        $_SERVER['HTTP_CLIENT_IP'] = '198.51.100.75';
+        $_SERVER['HTTP_X_FORWARDED_FOR'] = '203.0.113.45';
+
+        $this->assertAttemptFrom('192.168.1.100');
+        $this->assertArrayNotHasKey('oidc_proxy_config_warning', $this->transients);
+    }
+
+    public function testInvalidProxyCountCannotDefaultToOneHop(): void
+    {
+        $this->configureProxy(['SECURE_OIDC_TRUSTED_PROXY_COUNT' => '0']);
+        $_SERVER['HTTP_X_FORWARDED_FOR'] = '203.0.113.45';
+
+        $this->assertAttemptFrom('192.168.1.100');
+        $this->assertSame(HOUR_IN_SECONDS, $this->transient_expirations['oidc_proxy_config_warning']);
+    }
+
+    public function testUnknownHeaderCannotSelectArbitraryServerField(): void
+    {
+        $this->configureProxy(['SECURE_OIDC_PROXY_HEADER' => 'X-Other']);
+        $_SERVER['HTTP_X_OTHER'] = '198.51.100.1';
+        $_SERVER['HTTP_X_FORWARDED_FOR'] = '203.0.113.45';
+
+        $log = $this->captureErrorLog(function (): void {
+            $this->assertAttemptFrom('192.168.1.100');
+            $this->limiter->is_rate_limited('test_action');
         });
+        $this->assertSame(1, substr_count($log, 'SECURE_OIDC_PROXY_HEADER'));
+        $this->assertStringNotContainsString('X-Other', $log);
+        $this->assertSame(HOUR_IN_SECONDS, $this->transient_expirations['oidc_proxy_config_warning']);
+    }
 
-        $_SERVER['HTTP_X_FORWARDED_FOR'] = '203.0.113.99, 192.168.1.100';
-        $_SERVER['REMOTE_ADDR'] = '192.168.1.100';
+    public function testInvalidCountWarnsEvenWithoutForwardedHeader(): void
+    {
+        $this->configureProxy(['SECURE_OIDC_TRUSTED_PROXY_COUNT' => 'invalid-count']);
+        $log = $this->captureErrorLog(function (): void {
+            $this->assertAttemptFrom('192.168.1.100');
+            $this->limiter->is_rate_limited('test_action');
+        });
+        $this->assertSame(1, substr_count($log, 'SECURE_OIDC_TRUSTED_PROXY_COUNT'));
+        $this->assertStringNotContainsString('invalid-count', $log);
+    }
 
-        $limiter = new OIDC_Rate_Limiter();
+    #[\PHPUnit\Framework\Attributes\RunInSeparateProcess]
+    #[\PHPUnit\Framework\Attributes\PreserveGlobalState(false)]
+    public function testNonStringHeaderConstantWarnsAndFallsBackToPeer(): void
+    {
+        define('SECURE_OIDC_PROXY_HEADER', ['X-Forwarded-For']);
+        $this->configureProxy();
+        $_SERVER['HTTP_X_FORWARDED_FOR'] = '203.0.113.45';
 
-        // Record attempts - should use the forwarded IP (203.0.113.99)
-        $limiter->record_attempt('test_action');
+        $log = $this->captureErrorLog(function (): void {
+            $this->assertAttemptFrom('192.168.1.100');
+        });
+        $this->assertStringContainsString('Invalid SECURE_OIDC_PROXY_HEADER', $log);
+        $this->assertSame(HOUR_IN_SECONDS, $this->transient_expirations['oidc_proxy_config_warning']);
+    }
 
-        $this->assertInstanceOf(OIDC_Rate_Limiter::class, $limiter);
+    #[\PHPUnit\Framework\Attributes\RunInSeparateProcess]
+    #[\PHPUnit\Framework\Attributes\PreserveGlobalState(false)]
+    public function testBooleanCountConstantCannotBeCoercedToOneHop(): void
+    {
+        define('SECURE_OIDC_TRUSTED_PROXY_COUNT', true);
+        $this->configureProxy();
+        $_SERVER['HTTP_X_FORWARDED_FOR'] = '203.0.113.45';
+
+        $log = $this->captureErrorLog(function (): void {
+            $this->assertAttemptFrom('192.168.1.100');
+        });
+        $this->assertStringContainsString('Invalid SECURE_OIDC_TRUSTED_PROXY_COUNT', $log);
+        $this->assertSame(HOUR_IN_SECONDS, $this->transient_expirations['oidc_proxy_config_warning']);
+    }
+
+    public function testSingleAddressHeaderRejectsLists(): void
+    {
+        $this->configureProxy(['SECURE_OIDC_PROXY_HEADER' => 'X-Real-IP']);
+        $_SERVER['HTTP_X_REAL_IP'] = '198.51.100.1, 203.0.113.45';
+        $_SERVER['HTTP_X_FORWARDED_FOR'] = '203.0.113.45';
+
+        $this->assertAttemptFrom('192.168.1.100');
     }
 
     /**
@@ -556,34 +653,48 @@ class OIDCRateLimiterTest extends OIDCTestCase
      */
     public function testUnresolvableIpWarningIsThrottled(): void
     {
-        // Preserve the global state this test mutates.
-        $savedServer = $_SERVER;
+        $logContents = $this->captureErrorLog(function (): void {
+            unset($_SERVER['REMOTE_ADDR']);
+            $this->limiter->is_rate_limited('test_action');
+            $this->limiter->is_rate_limited('test_action');
+        });
+        $occurrences = substr_count($logContents, 'Could not determine client IP for rate limiting');
+        $this->assertSame(1, $occurrences, 'Warning should be logged once per hour, not on every call');
+    }
 
-        // Remove every IP source so get_client_ip() must use the 0.0.0.0 fallback.
-        unset(
-            $_SERVER['REMOTE_ADDR'],
-            $_SERVER['HTTP_X_REAL_IP'],
-            $_SERVER['HTTP_X_FORWARDED_FOR'],
-            $_SERVER['HTTP_CLIENT_IP']
-        );
-
+    private function captureErrorLog(callable $operation): string
+    {
         // Capture the global error_log() output to a temp file.
         $logFile     = tempnam(sys_get_temp_dir(), 'oidc-iplog');
         $previousLog = ini_set('error_log', $logFile);
 
         try {
-            $limiter = new OIDC_Rate_Limiter();
-            $limiter->is_rate_limited('test_action');
-            $limiter->is_rate_limited('test_action');
-
-            $logContents = (string) file_get_contents($logFile);
-            $occurrences = substr_count($logContents, 'Could not determine client IP for rate limiting');
-            $this->assertSame(1, $occurrences, 'Warning should be logged once per hour, not on every call');
+            $operation();
+            return (string) file_get_contents($logFile);
         } finally {
             ini_set('error_log', $previousLog);
             unlink($logFile);
-            $_SERVER = $savedServer;
         }
+    }
+
+    public function testLoginLimitExpiresAtOriginalWindowEndWithoutLockout(): void
+    {
+        $started = time() - 240;
+        $key = $this->seed_attempts('login', ['count' => 9, 'started' => $started]);
+        $this->assertFalse($this->limiter->get_lockout_expiry('login'));
+        $this->limiter->record_attempt('login');
+
+        $this->assertTrue($this->limiter->is_rate_limited('login'));
+        $this->assertSame(0, $this->limiter->get_remaining_attempts('login'));
+        $this->assertSame($started + 300, $this->limiter->get_lockout_expiry('login'));
+        $this->assertSame([$key => ['count' => 10, 'started' => $started]], $this->transients);
+
+        // A lingering attempts transient and a pre-upgrade lockout cannot extend the window.
+        $this->transients[$key]['started'] = time() - 300;
+        $this->transients[str_replace('oidc_attempts_', 'oidc_lockout_', $key)] = time();
+        $this->assertFalse($this->limiter->is_rate_limited('login'));
+        $this->assertFalse($this->limiter->get_lockout_expiry('login'));
+        $this->assertSame(10, $this->limiter->get_remaining_attempts('login'));
     }
 
     /**
