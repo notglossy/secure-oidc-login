@@ -158,6 +158,12 @@ When enabled, the IdP can terminate WordPress sessions directly (server-to-serve
 
 The endpoint validates the signed logout token per OIDC Back-Channel Logout 1.0 §2.6 (signature against the JWKS, `iss`, `aud`, `events`, `sub`/`sid`, no `nonce`) with single-use `jti` replay protection, then destroys all WordPress sessions for the matched user and clears their stored tokens.
 
+### JWKS Caching and Key Rotation
+
+Signing keys are normally cached for 15 minutes. If signature validation fails, the plugin retries once with freshly fetched JWKS keys even when the cached key set is still warm, allowing normal IdP key rotation without waiting for the cache to expire.
+
+Forced key-rotation fetches for the same JWKS URI share a **60-second cooldown across requests**. This prevents concurrent requests with invalid or unfamiliar signatures from overwhelming the IdP; during the cooldown, validation continues to use the cached keys.
+
 ### Login Hints
 
 A login link can pre-fill the IdP's identifier field by adding `login_hint` to the initiation URL:

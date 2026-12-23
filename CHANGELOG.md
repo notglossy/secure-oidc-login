@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Allowed Email Domains is now enforced on every sign-in, including for users already linked to an OIDC identity, before any WordPress user lookup or creation. A configured allowlist rejects missing email claims, and Require Verified Email still runs first when enabled. Review the list before narrowing it: linked administrators outside the allowed domains will also be blocked.
 - Environment overrides now take effect at runtime for every displayed setting except Default Role and Refresh Buffer, including Disable Native Login and Require Verified Email. Overridden non-credential database settings remain preserved on save; environment-controlled client credentials are cleared from storage.
 
+### Fixed
+- Signature failures now force a JWKS refresh even when the cache is warm, with forced key-rotation fetches for the same URI sharing a 60-second cooldown across requests to prevent fetch storms.
+
 ### Upgrade notes
 - Before changing the issuer, even from HTTP to HTTPS, verify another way to sign in as an administrator. Follow [Changing Identity Provider](README.md#changing-identity-provider) to reset identity links **before** saving the new issuer or activating a changed `SECURE_OIDC_ISSUER`. The override takes effect immediately, without a settings save.
 - Replace HTTP endpoints and issuer URLs with HTTPS. Existing stored and environment-provided HTTP values trigger an admin warning but do not block login. `SECURE_OIDC_ALLOW_INSECURE_DISCOVERY=true` permits HTTP for discovery (including direct requests) and manual configuration only for isolated testing.

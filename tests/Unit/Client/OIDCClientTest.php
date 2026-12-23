@@ -62,6 +62,8 @@ class OIDCClientTest extends OIDCTestCase
             'get_transient' => static fn($key) => false,
             'set_transient' => static fn($key, $value, $expiration) => true,
             'delete_transient' => static fn($key) => true,
+            'wp_cache_add' => static fn($key, $value, $group = '', $expiration = 0) => true,
+            'wp_cache_delete' => static fn($key, $group = '') => true,
             'apply_filters' => static fn($tag, $value) => $value,
         ]);
 
@@ -497,8 +499,19 @@ class OIDCClientTest extends OIDCTestCase
      */
     public function testValidateIdTokenReturnsErrorWhenSubMissing(): void
     {
-        // Mock JWT decode to return claims without sub
-        $this->markTestSkipped('JWT validation requires complex mocking of Firebase JWT library');
+        $key = $this->makeRsaSigningKey('missing-sub-key');
+        Functions\when('wp_safe_remote_get')->justReturn([
+            'body' => json_encode(['keys' => [$key['jwk']]]),
+            'response' => ['code' => 200],
+        ]);
+
+        $claims = $this->realJwtLoginClaims();
+        unset($claims['sub']);
+        $token = $this->signRs256Token($claims, $key['private_key'], 'missing-sub-key');
+        $result = $this->client->validate_id_token($token);
+
+        $this->assertInstanceOf(WP_Error::class, $result);
+        $this->assertStringContainsString('sub', $result->get_error_message());
     }
 
     /**
@@ -2155,6 +2168,387 @@ class OIDCClientTest extends OIDCTestCase
     }
 
     /**
+     * Encode bytes for a JWT or JWK without padding.
+     */
+    private function base64UrlEncode(string $bytes): string
+    {
+        return rtrim(strtr(base64_encode($bytes), '+/', '-_'), '=');
+    }
+
+    /**
+     * Generate an RSA signing key and its public JWK.
+     *
+     * @return array{private_key: string, jwk: array<string, string>}
+     */
+    private function makeRsaSigningKey(string $kid): array
+    {
+        $resource = openssl_pkey_new([
+            'private_key_bits' => 2048,
+            'private_key_type' => OPENSSL_KEYTYPE_RSA,
+        ]);
+        openssl_pkey_export($resource, $privateKey);
+        $details = openssl_pkey_get_details($resource);
+
+        return [
+            'private_key' => $privateKey,
+            'jwk' => [
+                'kty' => 'RSA',
+                'kid' => $kid,
+                'alg' => 'RS256',
+                'use' => 'sig',
+                'n' => $this->base64UrlEncode($details['rsa']['n']),
+                'e' => $this->base64UrlEncode($details['rsa']['e']),
+            ],
+        ];
+    }
+
+    /**
+     * Create a genuinely signed RS256 token.
+     *
+     * @param array<string, mixed> $claims
+     */
+    private function signRs256Token(array $claims, string $privateKey, ?string $kid): string
+    {
+        $header = ['alg' => 'RS256', 'typ' => 'JWT'];
+        if (null !== $kid) {
+            $header['kid'] = $kid;
+        }
+        $headerEncoded = $this->base64UrlEncode(json_encode($header));
+        $payloadEncoded = $this->base64UrlEncode(json_encode($claims));
+        $signingInput = "$headerEncoded.$payloadEncoded";
+        openssl_sign($signingInput, $signature, $privateKey, OPENSSL_ALGO_SHA256);
+        return "$signingInput." . $this->base64UrlEncode($signature);
+    }
+
+    /**
+     * Return the current login claims used by real JWT validation tests.
+     *
+     * @return array<string, mixed>
+     */
+    private function realJwtLoginClaims(): array
+    {
+        return [
+            'sub' => 'user-123-abc',
+            'iss' => 'https://idp.example.com',
+            'aud' => 'test-client-id',
+            'iat' => time(),
+            'exp' => time() + 300,
+        ];
+    }
+
+    /**
+     * Install a valid, integrity-protected warm JWKS cache.
+     *
+     * @param array<string, mixed> $jwks
+     */
+    private function warmJwksCache(array $jwks): void
+    {
+        $method = new \ReflectionMethod(OIDC_Client::class, 'generate_jwks_hmac');
+        $method->setAccessible(true);
+        Functions\when('get_transient')->justReturn([
+            'jwks' => $jwks,
+            'hmac' => $method->invoke($this->client, $jwks),
+        ]);
+    }
+
+    /**
+     * A new key ID must cause exactly one network refresh on the warm login path.
+     */
+    public function testNewKidWarmLoginRefreshesExactlyOnce(): void
+    {
+        $old = $this->makeRsaSigningKey('old-key');
+        $new = $this->makeRsaSigningKey('new-key');
+        $this->warmJwksCache(['keys' => [$old['jwk']]]);
+        $GLOBALS['wpdb'] = null;
+
+        $requests = 0;
+        Functions\when('wp_safe_remote_get')->alias(function () use (&$requests, $new) {
+            ++$requests;
+            return ['body' => json_encode(['keys' => [$new['jwk']]]), 'response' => ['code' => 200]];
+        });
+
+        $token = $this->signRs256Token($this->realJwtLoginClaims(), $new['private_key'], 'new-key');
+        $result = $this->client->validate_id_token($token);
+
+        $this->assertIsArray($result);
+        $this->assertSame('user-123-abc', $result['sub']);
+        $this->assertSame(1, $requests);
+    }
+
+    /**
+     * Logout validation shares the same new-key refresh behavior as login.
+     */
+    public function testNewKidWarmLogoutRefreshesExactlyOnce(): void
+    {
+        $old = $this->makeRsaSigningKey('old-key');
+        $new = $this->makeRsaSigningKey('new-key');
+        $this->warmJwksCache(['keys' => [$old['jwk']]]);
+
+        $requests = 0;
+        Functions\when('wp_safe_remote_get')->alias(function () use (&$requests, $new) {
+            ++$requests;
+            return ['body' => json_encode(['keys' => [$new['jwk']]]), 'response' => ['code' => 200]];
+        });
+        $storedJti = [];
+        $this->stubJtiOptionStorage($storedJti);
+
+        $token = $this->signRs256Token($this->getSampleLogoutTokenClaims(), $new['private_key'], 'new-key');
+        $result = $this->client->validate_logout_token($token);
+
+        $this->assertIsArray($result);
+        $this->assertSame(1, $requests);
+    }
+
+    /**
+     * A cold-cache random-kid logout probe must not fetch again immediately,
+     * including when the same cold request is repeated during the cooldown.
+     */
+    public function testColdCacheUnknownKidLogoutIsBoundedToOneFetchPerCooldown(): void
+    {
+        $cached = $this->makeRsaSigningKey('cached-key');
+        $unknown = $this->makeRsaSigningKey('random-logout-key');
+        $GLOBALS['wpdb'] = null;
+
+        $cooldown = false;
+        Functions\when('wp_cache_add')->alias(function () use (&$cooldown) {
+            if ($cooldown) {
+                return false;
+            }
+            $cooldown = true;
+            return true;
+        });
+
+        $requests = 0;
+        Functions\when('wp_safe_remote_get')->alias(function () use (&$requests, $cached) {
+            ++$requests;
+            return ['body' => json_encode(['keys' => [$cached['jwk']]]), 'response' => ['code' => 200]];
+        });
+
+        $token = $this->signRs256Token($this->getSampleLogoutTokenClaims(), $unknown['private_key'], 'random-logout-key');
+        $first = $this->client->validate_logout_token($token);
+        $second = $this->client->validate_logout_token($token);
+
+        $this->assertInstanceOf(WP_Error::class, $first);
+        $this->assertStringContainsString('key ID', $first->get_error_message());
+        $this->assertInstanceOf(WP_Error::class, $second);
+        $this->assertSame(1, $requests);
+    }
+
+    /**
+     * Failed cold-cache logout fetches must start the cooldown before HTTP so
+     * repeated random-kid probes cannot turn an IdP outage into request amplification.
+     */
+    public function testColdCacheFailedLogoutFetchIsBoundedToOneAttemptPerCooldown(): void
+    {
+        $unknown = $this->makeRsaSigningKey('random-unavailable-key');
+        $GLOBALS['wpdb'] = null;
+
+        $cooldown = false;
+        Functions\when('wp_cache_add')->alias(function () use (&$cooldown) {
+            if ($cooldown) {
+                return false;
+            }
+            $cooldown = true;
+            return true;
+        });
+
+        $requests = 0;
+        Functions\when('wp_safe_remote_get')->alias(function () use (&$requests) {
+            ++$requests;
+            return new WP_Error('http_error', 'IdP unavailable');
+        });
+
+        $token = $this->signRs256Token($this->getSampleLogoutTokenClaims(), $unknown['private_key'], 'random-unavailable-key');
+        $first = $this->client->validate_logout_token($token);
+        $second = $this->client->validate_logout_token($token);
+
+        $this->assertInstanceOf(WP_Error::class, $first);
+        $this->assertSame('jwks_fetch', $first->get_error_code());
+        $this->assertInstanceOf(WP_Error::class, $second);
+        $this->assertSame('jwks_fetch', $second->get_error_code());
+        $this->assertSame(1, $requests);
+    }
+
+    /**
+     * An ID that remains unknown after one successful refresh is still refused.
+     */
+    public function testUnknownKidRemainsRefusedAfterRefresh(): void
+    {
+        $cached = $this->makeRsaSigningKey('cached-key');
+        $unknown = $this->makeRsaSigningKey('unknown-key');
+        $this->warmJwksCache(['keys' => [$cached['jwk']]]);
+        $GLOBALS['wpdb'] = null;
+
+        $requests = 0;
+        Functions\when('wp_safe_remote_get')->alias(function () use (&$requests, $cached) {
+            ++$requests;
+            return ['body' => json_encode(['keys' => [$cached['jwk']]]), 'response' => ['code' => 200]];
+        });
+
+        $token = $this->signRs256Token($this->realJwtLoginClaims(), $unknown['private_key'], 'unknown-key');
+        $result = $this->client->validate_id_token($token);
+
+        $this->assertInstanceOf(WP_Error::class, $result);
+        $this->assertStringContainsString('key ID', $result->get_error_message());
+        $this->assertSame(1, $requests);
+    }
+
+    /**
+     * A key rotated under the same ID gets one fresh signature attempt.
+     */
+    public function testSameKidBadSignatureRetriesWithFreshKey(): void
+    {
+        $stale = $this->makeRsaSigningKey('shared-key');
+        $rotated = $this->makeRsaSigningKey('shared-key');
+        $this->warmJwksCache(['keys' => [$stale['jwk']]]);
+        $GLOBALS['wpdb'] = null;
+
+        $requests = 0;
+        Functions\when('wp_safe_remote_get')->alias(function () use (&$requests, $rotated) {
+            ++$requests;
+            return ['body' => json_encode(['keys' => [$rotated['jwk']]]), 'response' => ['code' => 200]];
+        });
+
+        $token = $this->signRs256Token($this->realJwtLoginClaims(), $rotated['private_key'], 'shared-key');
+        $result = $this->client->validate_id_token($token);
+
+        $this->assertIsArray($result);
+        $this->assertSame(1, $requests);
+    }
+
+    /**
+     * A stale options-cache miss on both workers is resolved by INSERT IGNORE,
+     * not by add_option or a non-atomic check-then-set sequence.
+     */
+    public function testConcurrentRefreshesUseDurableAtomicClaim(): void
+    {
+        $cached = $this->makeRsaSigningKey('cached-key');
+        $unknown = $this->makeRsaSigningKey('unknown-key');
+        $this->warmJwksCache(['keys' => [$cached['jwk']]]);
+
+        $insertCount = 0;
+        global $wpdb;
+        $wpdb = new class($insertCount) extends \wpdb {
+            private int $insertCount;
+            public function __construct(int &$insertCount)
+            {
+                $this->insertCount = &$insertCount;
+            }
+            public function query($query)
+            {
+                if (str_contains($query, 'INSERT IGNORE')) {
+                    ++$this->insertCount;
+                    return 1 === $this->insertCount ? 1 : 0;
+                }
+                return 1;
+            }
+        };
+        // Both workers observe a stale cache miss before either INSERT lands.
+        Functions\when('get_option')->alias(fn($name, $default = false) => 'secure_oidc_login_settings' === $name
+            ? ['client_id' => 'test-client-id', 'issuer' => 'https://idp.example.com']
+            : $default);
+
+        $requests = 0;
+        Functions\when('wp_safe_remote_get')->alias(function () use (&$requests, $unknown) {
+            ++$requests;
+            return ['body' => json_encode(['keys' => [$unknown['jwk']]]), 'response' => ['code' => 200]];
+        });
+
+        $token = $this->signRs256Token($this->realJwtLoginClaims(), $unknown['private_key'], 'unknown-key');
+        $this->assertIsArray($this->client->validate_id_token($token));
+        $this->assertInstanceOf(WP_Error::class, $this->client->validate_id_token($token));
+        $this->assertSame(1, $requests);
+        $this->assertSame(2, $insertCount);
+        $GLOBALS['wpdb'] = null;
+    }
+
+    /**
+     * Missing key IDs are rejected before cache or network access.
+     */
+    public function testMissingKidIsRejectedWithoutRefresh(): void
+    {
+        $key = $this->makeRsaSigningKey('unused');
+        $requests = 0;
+        Functions\when('wp_safe_remote_get')->alias(function () use (&$requests) {
+            ++$requests;
+            return new WP_Error('http_error', 'must not be called');
+        });
+
+        $token = $this->signRs256Token($this->realJwtLoginClaims(), $key['private_key'], null);
+        $result = $this->client->validate_id_token($token);
+
+        $this->assertInstanceOf(WP_Error::class, $result);
+        $this->assertStringContainsString('kid', $result->get_error_message());
+        $this->assertSame(0, $requests);
+    }
+
+    /**
+     * The atomic durable cooldown bounds junk logout-style key probes even when
+     * every refresh fails, while valid cached keys continue to authenticate.
+     */
+    public function testFailedRefreshesAreRateLimitedAndCachedKeysStillWork(): void
+    {
+        $cached = $this->makeRsaSigningKey('cached-key');
+        $junk = $this->makeRsaSigningKey('junk-key');
+        $this->warmJwksCache(['keys' => [$cached['jwk']]]);
+
+        $storedOptions = [];
+        global $wpdb;
+        $wpdb = new class($storedOptions) extends \wpdb {
+            private $storedOptions;
+            public int $inserts = 0;
+            public function __construct(array &$storedOptions)
+            {
+                $this->storedOptions = &$storedOptions;
+            }
+            public function query($query)
+            {
+                $this->queries[] = $query;
+                if (str_contains($query, 'INSERT IGNORE')) {
+                    ++$this->inserts;
+                    [$name, $value] = $this->last_args;
+                    if (isset($this->storedOptions[$name])) {
+                        return 0;
+                    }
+                    $this->storedOptions[$name] = $value;
+                    return 1;
+                }
+                return 1;
+            }
+        };
+        Functions\when('get_option')->alias(function ($name, $default = false) use (&$storedOptions) {
+            if ('secure_oidc_login_settings' === $name) {
+                return ['client_id' => 'test-client-id', 'issuer' => 'https://idp.example.com'];
+            }
+            return $storedOptions[$name] ?? $default;
+        });
+
+        $requests = 0;
+        Functions\when('wp_safe_remote_get')->alias(function () use (&$requests) {
+            ++$requests;
+            return new WP_Error('http_error', 'IdP unavailable');
+        });
+
+        $junkToken = $this->signRs256Token($this->realJwtLoginClaims(), $junk['private_key'], 'junk-key');
+        $first = $this->client->validate_id_token($junkToken);
+        $second = $this->client->validate_id_token($junkToken);
+        $third = $this->client->validate_id_token($junkToken);
+
+        $this->assertSame('jwks_fetch', $first->get_error_code());
+        $this->assertInstanceOf(WP_Error::class, $second);
+        $this->assertInstanceOf(WP_Error::class, $third);
+        $this->assertSame(1, $requests, 'The first failed fetch must start the cooldown');
+        $this->assertSame(1, $wpdb->inserts, 'The durable unique key must be the only refresh lock');
+        $this->assertGreaterThan(time() + 55, (int) $storedOptions['oidc_jwks_refresh_cooldown']);
+        $this->assertLessThanOrEqual(time() + 60, (int) $storedOptions['oidc_jwks_refresh_cooldown']);
+
+        $validToken = $this->signRs256Token($this->realJwtLoginClaims(), $cached['private_key'], 'cached-key');
+        $this->assertIsArray($this->client->validate_id_token($validToken));
+        $this->assertSame(1, $requests, 'Known cached keys must not refresh during the cooldown');
+        $GLOBALS['wpdb'] = null;
+    }
+
+    /**
      * Test decode_and_verify_jwt handles JWKS keys without 'alg' field.
      *
      * Some IdPs omit the 'alg' field in JWKS keys. The client should
@@ -2179,7 +2573,7 @@ class OIDCClientTest extends OIDCTestCase
         $reflection->setAccessible(true);
 
         // Create a JWT with RS256 algorithm in header
-        $header = rtrim(strtr(base64_encode(json_encode(['alg' => 'RS256', 'typ' => 'JWT'])), '+/', '-_'), '=');
+        $header = rtrim(strtr(base64_encode(json_encode(['alg' => 'RS256', 'typ' => 'JWT', 'kid' => 'test-key'])), '+/', '-_'), '=');
         $payload = rtrim(strtr(base64_encode('{"sub":"test"}'), '+/', '-_'), '=');
         $signature = rtrim(strtr(base64_encode('fake-sig'), '+/', '-_'), '=');
 
@@ -2370,7 +2764,7 @@ class OIDCClientTest extends OIDCTestCase
         $reflection->setAccessible(true);
 
         // Create header without 'alg' field
-        $header = rtrim(strtr(base64_encode(json_encode(['typ' => 'JWT'])), '+/', '-_'), '=');
+        $header = rtrim(strtr(base64_encode(json_encode(['typ' => 'JWT', 'kid' => 'test-key'])), '+/', '-_'), '=');
         $payload = rtrim(strtr(base64_encode('{"sub":"test"}'), '+/', '-_'), '=');
         $signature = rtrim(strtr(base64_encode('fake-sig'), '+/', '-_'), '=');
 
@@ -2404,7 +2798,7 @@ class OIDCClientTest extends OIDCTestCase
         $reflection->setAccessible(true);
 
         // Create a JWT with HS256 algorithm (symmetric - should be rejected)
-        $header = rtrim(strtr(base64_encode(json_encode(['alg' => 'HS256', 'typ' => 'JWT'])), '+/', '-_'), '=');
+        $header = rtrim(strtr(base64_encode(json_encode(['alg' => 'HS256', 'typ' => 'JWT', 'kid' => 'test-key'])), '+/', '-_'), '=');
         $payload = rtrim(strtr(base64_encode('{"sub":"test"}'), '+/', '-_'), '=');
         $signature = rtrim(strtr(base64_encode('fake-sig'), '+/', '-_'), '=');
 
@@ -2438,7 +2832,7 @@ class OIDCClientTest extends OIDCTestCase
         $reflection->setAccessible(true);
 
         // Create a JWT with 'none' algorithm (no signature - should be rejected)
-        $header = rtrim(strtr(base64_encode(json_encode(['alg' => 'none', 'typ' => 'JWT'])), '+/', '-_'), '=');
+        $header = rtrim(strtr(base64_encode(json_encode(['alg' => 'none', 'typ' => 'JWT', 'kid' => 'test-key'])), '+/', '-_'), '=');
         $payload = rtrim(strtr(base64_encode('{"sub":"test"}'), '+/', '-_'), '=');
         $signature = rtrim(strtr(base64_encode(''), '+/', '-_'), '=');
 
@@ -2469,7 +2863,7 @@ class OIDCClientTest extends OIDCTestCase
         $reflection->setAccessible(true);
 
         foreach (['HS256', 'HS384', 'HS512'] as $symmetric_alg) {
-            $header = rtrim(strtr(base64_encode(json_encode(['alg' => $symmetric_alg, 'typ' => 'JWT'])), '+/', '-_'), '=');
+            $header = rtrim(strtr(base64_encode(json_encode(['alg' => $symmetric_alg, 'typ' => 'JWT', 'kid' => 'test-key'])), '+/', '-_'), '=');
             $payload = rtrim(strtr(base64_encode('{"sub":"test"}'), '+/', '-_'), '=');
             $signature = rtrim(strtr(base64_encode('fake-sig'), '+/', '-_'), '=');
 
@@ -2501,7 +2895,7 @@ class OIDCClientTest extends OIDCTestCase
         $reflection->setAccessible(true);
 
         // Create a JWT with a fabricated algorithm
-        $header = rtrim(strtr(base64_encode(json_encode(['alg' => 'FAKE256', 'typ' => 'JWT'])), '+/', '-_'), '=');
+        $header = rtrim(strtr(base64_encode(json_encode(['alg' => 'FAKE256', 'typ' => 'JWT', 'kid' => 'test-key'])), '+/', '-_'), '=');
         $payload = rtrim(strtr(base64_encode('{"sub":"test"}'), '+/', '-_'), '=');
         $signature = rtrim(strtr(base64_encode('fake-sig'), '+/', '-_'), '=');
 
@@ -2535,7 +2929,7 @@ class OIDCClientTest extends OIDCTestCase
         $reflection->setAccessible(true);
 
         foreach (['RS256', 'ES256', 'PS256', 'EdDSA'] as $allowed_alg) {
-            $header = rtrim(strtr(base64_encode(json_encode(['alg' => $allowed_alg, 'typ' => 'JWT'])), '+/', '-_'), '=');
+            $header = rtrim(strtr(base64_encode(json_encode(['alg' => $allowed_alg, 'typ' => 'JWT', 'kid' => 'test-key'])), '+/', '-_'), '=');
             $payload = rtrim(strtr(base64_encode('{"sub":"test"}'), '+/', '-_'), '=');
             $signature = rtrim(strtr(base64_encode('fake-sig'), '+/', '-_'), '=');
 
@@ -2582,7 +2976,7 @@ class OIDCClientTest extends OIDCTestCase
         $reflection->setAccessible(true);
 
         // ES256 is in the hardcoded safe list but NOT in this IdP's supported list
-        $header = rtrim(strtr(base64_encode(json_encode(['alg' => 'ES256', 'typ' => 'JWT'])), '+/', '-_'), '=');
+        $header = rtrim(strtr(base64_encode(json_encode(['alg' => 'ES256', 'typ' => 'JWT', 'kid' => 'test-key'])), '+/', '-_'), '=');
         $payload = rtrim(strtr(base64_encode('{"sub":"test"}'), '+/', '-_'), '=');
         $signature = rtrim(strtr(base64_encode('fake-sig'), '+/', '-_'), '=');
 
@@ -2623,7 +3017,7 @@ class OIDCClientTest extends OIDCTestCase
         $reflection->setAccessible(true);
 
         // RS256 is both in the hardcoded list and IdP's supported list
-        $header = rtrim(strtr(base64_encode(json_encode(['alg' => 'RS256', 'typ' => 'JWT'])), '+/', '-_'), '=');
+        $header = rtrim(strtr(base64_encode(json_encode(['alg' => 'RS256', 'typ' => 'JWT', 'kid' => 'test-key'])), '+/', '-_'), '=');
         $payload = rtrim(strtr(base64_encode('{"sub":"test"}'), '+/', '-_'), '=');
         $signature = rtrim(strtr(base64_encode('fake-sig'), '+/', '-_'), '=');
 
@@ -2780,7 +3174,7 @@ class OIDCClientTest extends OIDCTestCase
         $reflection->setAccessible(true);
 
         // ES256 is in the hardcoded safe list and should pass with no IdP restriction
-        $header = rtrim(strtr(base64_encode(json_encode(['alg' => 'ES256', 'typ' => 'JWT'])), '+/', '-_'), '=');
+        $header = rtrim(strtr(base64_encode(json_encode(['alg' => 'ES256', 'typ' => 'JWT', 'kid' => 'test-key'])), '+/', '-_'), '=');
         $payload = rtrim(strtr(base64_encode('{"sub":"test"}'), '+/', '-_'), '=');
         $signature = rtrim(strtr(base64_encode('fake-sig'), '+/', '-_'), '=');
 
@@ -3127,7 +3521,7 @@ class OIDCClientTest extends OIDCTestCase
         $reflection = new \ReflectionMethod(OIDC_Client::class, 'decode_and_verify_jwt');
         $reflection->setAccessible(true);
 
-        $header = rtrim(strtr(base64_encode(json_encode(['alg' => 'RS256', 'typ' => 'JWT'])), '+/', '-_'), '=');
+        $header = rtrim(strtr(base64_encode(json_encode(['alg' => 'RS256', 'typ' => 'JWT', 'kid' => 'test-key'])), '+/', '-_'), '=');
         $payload = rtrim(strtr(base64_encode('{"sub":"test"}'), '+/', '-_'), '=');
         $signature = rtrim(strtr(base64_encode('fake-sig'), '+/', '-_'), '=');
 
