@@ -135,9 +135,13 @@ Navigate to **Settings > OIDC Auth** in your WordPress admin panel.
 | Max Authentication Age | Maximum seconds since the user last authenticated at the IdP (`max_age` request parameter). When set, the ID token `auth_time` claim is required and verified. 0 disables. | No |
 | Prompt | OIDC `prompt` parameter: provider default, `login` (always re-prompt for credentials), `consent`, or `select_account` | No |
 
-Use HTTPS for the authorization, token, userinfo and end session endpoints, the JWKS URI and the issuer. If you enter an insecure URL manually, the settings page names the field, keeps its previous value and saves other valid changes. Optional URLs may be left blank.
+Use HTTPS for the discovery URL (including direct discovery requests), the authorization, token, userinfo and end session endpoints, the JWKS URI and the issuer. Optional URLs may be left blank.
 
-**Upgrading:** Existing HTTP values and HTTP environment overrides trigger an admin warning, not a login block. Replace them with HTTPS at their source. If the issuer changes, follow [Changing Identity Provider](#changing-identity-provider) before saving. For isolated testing only, `SECURE_OIDC_ALLOW_INSECURE_DISCOVERY=true` permits HTTP for discovery and manual configuration. Never use it in production: HTTP can expose credentials or let someone replace signing keys.
+If a provider URL or client credential fails validation when you save, the settings page identifies the error and keeps the previous provider URLs, credentials and discovery metadata together. Other valid settings still save.
+
+**Upgrading:** Existing HTTP values and HTTP environment overrides trigger an admin warning, not a login block. If the issuer changes, first verify another way to sign in as an administrator. Then follow [Changing Identity Provider](#changing-identity-provider) to reset identity links **before** saving the new issuer or activating a changed `SECURE_OIDC_ISSUER`. The override takes effect immediately, without a settings save. Once you have completed any required reset, replace HTTP values with HTTPS at their source.
+
+**Testing only:** `SECURE_OIDC_ALLOW_INSECURE_DISCOVERY=true` permits HTTP for discovery (including direct requests) and manual configuration. Never use it in production: HTTP can expose credentials or let someone replace signing keys.
 
 #### Login Settings
 
@@ -243,7 +247,7 @@ For enhanced security in production environments, you can override sensitive set
 
 **Discovery:**
 - `SECURE_OIDC_DISCOVERY_URL` - Pre-populates the Discovery URL field
-- `SECURE_OIDC_ALLOW_INSECURE_DISCOVERY` - Permit HTTP for discovery, manually entered endpoints, JWKS URI and issuer for testing only (default: false)
+- `SECURE_OIDC_ALLOW_INSECURE_DISCOVERY` - Permit HTTP for discovery (including direct requests), manually entered endpoints, JWKS URI and issuer for isolated testing only (default: false)
 
 **OIDC Endpoints:**
 - `SECURE_OIDC_AUTHORIZATION_ENDPOINT` - Overrides the Authorization Endpoint
@@ -256,7 +260,7 @@ For enhanced security in production environments, you can override sensitive set
 - `SECURE_OIDC_TOKEN_ENDPOINT_AUTH_METHOD` - Overrides the token endpoint auth method (`client_secret_basic` or `client_secret_post`)
 
 **Token Validation:**
-- `SECURE_OIDC_ISSUER` - Overrides the expected Issuer value for JWT validation
+- `SECURE_OIDC_ISSUER` - Overrides the expected issuer immediately, without a settings save. Follow [Changing Identity Provider](#changing-identity-provider) before activating a different issuer.
 
 **Access Control:**
 - `SECURE_OIDC_ALLOWED_EMAIL_DOMAINS` - Overrides the Allowed Email Domains setting (comma-separated list)
@@ -461,13 +465,13 @@ Each WordPress account is linked to one identity, using the `sub` claim and the 
 
 If you move to a new provider, or yours changes its issuer URL or starts issuing new `sub` values, reset the links so users can be linked again by verified email:
 
-1. Pick a quiet time, have the new provider's settings ready, and stay signed in to WordPress as an administrator.
+1. Verify another way to sign in as an administrator. Pick a quiet time, prepare the new settings without activating them, and stay signed in to WordPress as an administrator.
 2. Click **Reset Identity Links** at the bottom of **Settings > OIDC Auth**. Everyone who is linked is signed out, except you.
-3. Save the new provider's settings straight away.
+3. Immediately after the reset, save the new provider's settings or activate the changed `SECURE_OIDC_ISSUER`. The override takes effect without a settings save.
 4. Check that **Linked accounts** is 0. If someone signed in through the old provider in the meantime, reset again.
 5. Test the new sign-in in a private window before you sign out.
 
-Reset before you save, not after. Links made by version 1.4.0 or earlier have no issuer until that user next signs in. Until then, a new provider that reuses a `sub` value from the old one could sign someone in to the wrong account.
+Always reset links before the issuer changes. Links made by version 1.4.0 or earlier have no issuer until that user next signs in. Until then, a new provider that reuses a `sub` value from the old one could sign someone in to the wrong account.
 
 > **Warning:** If you skip the reset, existing users, administrators included, may not be able to sign in with SSO. With "Disable Native Login" enabled, you would then need WP-CLI or the emergency bypass to get back in.
 

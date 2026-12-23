@@ -11,10 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Secure OIDC Login now runs only on single-site WordPress. Multisite activation is refused and existing Multisite installations stop handling sign-ins. Confirm another way to sign in before upgrading, then deactivate the plugin on the network or individual sites where it was enabled.
 
 ### Security
-- Manual authorization, token, userinfo and end session endpoints, JWKS URI and issuer now require HTTPS. An invalid field retains its previous value without discarding other valid edits.
+- Direct discovery requests, manually entered authorization, token, userinfo and end session endpoints, the JWKS URI and the issuer now require HTTPS. If a provider URL or client credential fails validation, the plugin keeps the previous provider URLs, credentials and discovery metadata together and saves unrelated valid settings.
 
 ### Upgrade notes
-- Replace HTTP endpoints and issuer URLs with HTTPS. Existing stored and environment-provided HTTP values trigger an admin warning but do not block login. `SECURE_OIDC_ALLOW_INSECURE_DISCOVERY=true` permits HTTP for testing only.
+- Before changing the issuer, even from HTTP to HTTPS, verify another way to sign in as an administrator. Follow [Changing Identity Provider](README.md#changing-identity-provider) to reset identity links **before** saving the new issuer or activating a changed `SECURE_OIDC_ISSUER`. The override takes effect immediately, without a settings save.
+- Replace HTTP endpoints and issuer URLs with HTTPS. Existing stored and environment-provided HTTP values trigger an admin warning but do not block login. `SECURE_OIDC_ALLOW_INSECURE_DISCOVERY=true` permits HTTP for discovery (including direct requests) and manual configuration only for isolated testing.
 
 ## [1.5.0] - 2026-12-23
 

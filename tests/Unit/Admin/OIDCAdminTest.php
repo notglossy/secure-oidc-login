@@ -843,6 +843,85 @@ class OIDCAdminTest extends OIDCTestCase
     }
 
     /**
+     * @dataProvider providerSwitchCases
+     */
+    public function testProviderSwitchSavesOnlyAsAGroup(array $changes, ?string $error, bool $overrideSecret = false): void
+    {
+        $stored = [
+            'client_id' => 'old-id',
+            'client_secret' => 'old-secret',
+            'token_endpoint_auth_method' => 'client_secret_post',
+            'id_token_signing_alg_values_supported' => ['RS256'],
+            'authorization_response_iss_parameter_supported' => true,
+        ];
+        $input = [
+            'client_id' => 'new-id',
+            'client_secret' => 'new-secret',
+            'token_endpoint_auth_method' => 'client_secret_basic',
+            'id_token_signing_alg_values_supported' => '["ES256"]',
+            'authorization_response_iss_parameter_supported' => '0',
+            'login_button_text' => 'Continue',
+            'token_refresh_buffer' => '450',
+        ];
+        foreach (self::PROVIDER_URLS as $field) {
+            $stored[$field] = "https://old.example.com/$field";
+            $input[$field] = "https://new.example.com/$field";
+        }
+        $stored['authorization_response_iss_issuer_hash'] = hash('sha256', $stored['issuer']);
+        Functions\when('get_option')->justReturn($stored);
+        $errors = [];
+        Functions\when('add_settings_error')->alias(static function ($setting, $code, $message) use (&$errors) {
+            $errors[$code] = $message;
+        });
+
+        $environment = $this->isolateEndpointEnvironment(null);
+        foreach (['SECURE_OIDC_ALLOW_UNSAFE', 'SECURE_OIDC_CLIENT_ID', 'SECURE_OIDC_CLIENT_SECRET'] as $name) {
+            $environment[$name] = getenv($name);
+            putenv($name);
+        }
+        putenv('SECURE_OIDC_ALLOW_UNSAFE=true');
+        if ($overrideSecret) {
+            putenv('SECURE_OIDC_CLIENT_SECRET=environment-secret');
+        }
+        $_POST['_wpnonce'] = 'valid-nonce';
+        try {
+            $result = $this->admin->sanitize_settings($changes + $input);
+
+            $this->assertSame('Continue', $result['login_button_text']);
+            $this->assertSame(450, $result['token_refresh_buffer']);
+            $this->assertSame(null === $error ? [] : [$error], array_keys($errors));
+            if (null !== $error) {
+                $this->assertStringContainsString('provider URLs, client credentials, token authentication method and discovery metadata', $errors[$error]);
+            }
+            $expected = null === $error ? $input : $stored;
+            foreach (self::PROVIDER_URLS as $field) {
+                $this->assertSame($expected[$field], $result[$field], $field);
+            }
+            $this->assertSame($expected['client_id'], $result['client_id']);
+            $this->assertSame($overrideSecret ? '' : $expected['client_secret'], $result['client_secret']);
+            $this->assertSame($expected['token_endpoint_auth_method'], $result['token_endpoint_auth_method']);
+            $this->assertSame(null === $error ? ['ES256'] : ['RS256'], $result['id_token_signing_alg_values_supported']);
+            $this->assertSame(null !== $error, $result['authorization_response_iss_parameter_supported']);
+        } finally {
+            unset($_POST['_wpnonce']);
+            $this->restoreEndpointEnvironment($environment);
+        }
+    }
+
+    public static function providerSwitchCases(): array
+    {
+        $http = ['token_endpoint' => 'http://new.example.com/token'];
+        return [
+            'HTTP token endpoint' => [$http, 'token_endpoint_invalid_url'],
+            'environment secret stays cleared' => [$http, 'token_endpoint_invalid_url', true],
+            'long issuer' => [['issuer' => 'https://new.example.com/' . str_repeat('a', 512)], 'issuer_too_long'],
+            'long client ID' => [['client_id' => str_repeat('a', 256)], 'client_id_too_long'],
+            'long secret' => [['client_secret' => str_repeat('a', 513)], 'client_secret_too_long'],
+            'valid switch' => [[], null],
+        ];
+    }
+
+    /**
      * @dataProvider endpointNoticeProvider
      */
     public function testWarningUsesEffectiveProviderUrls(string $field, string $stored, ?string $env, bool $warn): void
@@ -2009,18 +2088,40 @@ class OIDCAdminTest extends OIDCTestCase
             $this->assertSame('https://stored.example.com', $settings['issuer']);
             $this->assertSame('https://stored.example.com/token', $settings['token_endpoint']);
             $this->assertFalse($settings['authorization_response_iss_parameter_supported']);
+            $this->assertFalse(\Secure_OIDC_Login::requires_response_iss($settings, 'https://override.example.com'));
+            $this->assertTrue(\Secure_OIDC_Login::requires_response_iss($settings, $settings['issuer']));
 
             $settings = $this->admin->sanitize_settings(['authorization_response_iss_parameter_supported' => '1']);
             $settings = $this->admin->sanitize_settings([]);
             $this->assertTrue($settings['authorization_response_iss_parameter_supported']);
             $this->assertSame('https://stored.example.com', $settings['issuer']);
+            $this->assertTrue(\Secure_OIDC_Login::requires_response_iss($settings, $settings['issuer']));
+
+            $negative = $this->admin->sanitize_settings(['authorization_response_iss_parameter_supported' => '0']);
+            $this->assertFalse(\Secure_OIDC_Login::requires_response_iss($negative, 'https://override.example.com'));
+            $this->assertTrue(\Secure_OIDC_Login::requires_response_iss($negative, $settings['issuer']));
 
             putenv('SECURE_OIDC_ISSUER=https://third.example.com');
-            $this->assertFalse($this->admin->sanitize_settings([])['authorization_response_iss_parameter_supported']);
+            $settings = $this->admin->sanitize_settings([]);
+            $this->assertFalse($settings['authorization_response_iss_parameter_supported']);
+            $this->assertFalse(\Secure_OIDC_Login::requires_response_iss($settings, 'https://third.example.com'));
 
             putenv('SECURE_OIDC_ISSUER');
+            $this->assertTrue(\Secure_OIDC_Login::requires_response_iss($settings, $settings['issuer']));
             $restored = $this->admin->sanitize_settings(['issuer' => $settings['issuer']]);
-            $this->assertFalse($restored['authorization_response_iss_parameter_supported']);
+            $this->assertTrue($restored['authorization_response_iss_parameter_supported']);
+
+            $manual = $this->admin->sanitize_settings(['issuer' => 'https://manual.example.com']);
+            $this->assertFalse($manual['authorization_response_iss_parameter_supported']);
+            $this->assertFalse(\Secure_OIDC_Login::requires_response_iss($manual, $settings['issuer']));
+
+            $settings = $this->admin->sanitize_settings([
+                'issuer' => $settings['issuer'],
+                'authorization_response_iss_parameter_supported' => '0',
+            ]);
+            $this->assertFalse(\Secure_OIDC_Login::requires_response_iss($settings, $settings['issuer']));
+            $saved = $this->admin->sanitize_settings(['issuer' => $settings['issuer']]);
+            $this->assertFalse($saved['authorization_response_iss_parameter_supported']);
         } finally {
             unset($_POST['_wpnonce']);
             $this->restoreEndpointEnvironment($environment);

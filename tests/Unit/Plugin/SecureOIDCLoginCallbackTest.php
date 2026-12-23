@@ -31,18 +31,20 @@ class SecureOIDCLoginCallbackTest extends OIDCTestCase
         bool $tagged,
         ?string $override,
         string $expectedError,
-        string $storedIssuer = 'https://stored.example.com'
+        string $storedIssuer = 'https://stored.example.com',
+        bool $storedEvidence = false
     ): void {
         $options = [
             'issuer' => $storedIssuer,
-            'authorization_response_iss_parameter_supported' => true,
+            'authorization_response_iss_parameter_supported' => $tagged || !$storedEvidence,
         ];
         if ($tagged) {
             $options['authorization_response_iss_issuer_hash'] = hash('sha256', 'https://override.example.com');
         }
-        if (null !== $override) {
-            putenv('SECURE_OIDC_ISSUER=' . $override);
+        if ($storedEvidence) {
+            $options['authorization_response_iss_stored_issuer_hash'] = hash('sha256', $storedIssuer);
         }
+        putenv(null === $override ? 'SECURE_OIDC_ISSUER' : 'SECURE_OIDC_ISSUER=' . $override);
 
         // An IdP error reaches normal callback handling only if iss is optional.
         $_GET = ['state' => 'flow', 'error' => 'access_denied'];
@@ -75,5 +77,10 @@ class SecureOIDCLoginCallbackTest extends OIDCTestCase
         yield 'discovered override' => [true, 'https://override.example.com', 'issuer_mismatch'];
         yield 'override changed' => [true, 'https://third.example.com', 'idp_error'];
         yield 'override removed' => [true, null, 'idp_error'];
+        $stored = 'https://stored.example.com';
+        yield 'ordinary save under override' => [false, 'https://override.example.com', 'idp_error', $stored, true];
+        yield 'override removed after ordinary save' => [false, null, 'issuer_mismatch', $stored, true];
+        yield 'override removed after discovery' => [true, null, 'issuer_mismatch', $stored, true];
+        yield 'neither provider active' => [true, 'https://third.example.com', 'idp_error', $stored, true];
     }
 }

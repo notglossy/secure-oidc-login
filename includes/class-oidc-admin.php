@@ -845,18 +845,23 @@ class OIDC_Admin {
 
 		// Credential fields that require special security handling
 		$credential_fields = array( 'client_id', 'client_secret' );
+		$provider_rejected = false;
+		$provider_notice   = __( 'Changes to provider URLs, client credentials, token authentication method and discovery metadata were not saved.', 'secure-oidc-login' );
 
 		foreach ( $text_fields as $field ) {
 			$value = sanitize_text_field( $input[ $field ] ?? '' );
 
 			// SECURITY: Block saving credentials unless unsafe mode is explicitly enabled
 			// or the field is being set via environment variable
-			if ( in_array( $field, $credential_fields, true ) ) {
+			$is_credential = in_array( $field, $credential_fields, true );
+			if ( $is_credential ) {
 				$env_var           = 'SECURE_OIDC_' . strtoupper( $field );
 				$is_env_overridden = false !== getenv( $env_var ) && '' !== getenv( $env_var );
 
 				// If env var is set, don't allow database storage (ignore input)
 				if ( $is_env_overridden ) {
+					// Never restore a database credential during a provider rollback.
+					unset( $existing_settings[ $field ] );
 					$sanitized[ $field ] = '';
 					continue;
 				}
@@ -880,6 +885,9 @@ class OIDC_Admin {
 
 			// Validate length if max length is defined for this field
 			if ( isset( $max_lengths[ $field ] ) && strlen( $value ) > $max_lengths[ $field ] ) {
+				if ( $is_credential ) {
+					$provider_rejected = true;
+				}
 				add_settings_error(
 					'secure_oidc_login_settings',
 					$field . '_too_long',
@@ -888,7 +896,7 @@ class OIDC_Admin {
 						__( '%1$s exceeds maximum length of %2$d characters.', 'secure-oidc-login' ),
 						ucwords( str_replace( '_', ' ', $field ) ),
 						$max_lengths[ $field ]
-					)
+					) . ( $is_credential ? ' ' . $provider_notice : '' )
 				);
 				// Preserve the existing value if validation fails
 				$sanitized[ $field ] = $existing_settings[ $field ] ?? '';
@@ -917,9 +925,9 @@ class OIDC_Admin {
 						/* translators: %s: provider URL field name. */
 						__( '%s was not saved. Enter a valid HTTPS URL.', 'secure-oidc-login' ),
 						ucwords( str_replace( '_', ' ', $field ) )
-					)
+					) . ' ' . $provider_notice
 				);
-				$sanitized[ $field ] = $existing_settings[ $field ] ?? '';
+				$provider_rejected = true;
 				continue;
 			}
 
@@ -933,13 +941,21 @@ class OIDC_Admin {
 						__( '%1$s exceeds maximum length of %2$d characters.', 'secure-oidc-login' ),
 						ucwords( str_replace( '_', ' ', $field ) ),
 						$max_lengths[ $field ]
-					)
+					) . ' ' . $provider_notice
 				);
-				// Preserve the existing value if validation fails
-				$sanitized[ $field ] = $existing_settings[ $field ] ?? '';
+				$provider_rejected = true;
 			} else {
 				$sanitized[ $field ] = $value;
 			}
+		}
+
+		// Never combine one provider's endpoints with another's credentials or discovery data.
+		if ( $provider_rejected ) {
+			foreach ( array_merge( self::URL_FIELDS, $credential_fields ) as $field ) {
+				$sanitized[ $field ] = $existing_settings[ $field ] ?? '';
+			}
+			$input['token_endpoint_auth_method'] = $existing_settings['token_endpoint_auth_method'] ?? null;
+			unset( $input['id_token_signing_alg_values_supported'], $input['authorization_response_iss_parameter_supported'] );
 		}
 
 		foreach ( $checkbox_fields as $field ) {
@@ -1033,6 +1049,15 @@ class OIDC_Admin {
 		if ( $sanitized['authorization_response_iss_parameter_supported'] ) {
 			// Bind discovery to the effective provider without storing an environment URL.
 			$sanitized['authorization_response_iss_issuer_hash'] = hash( 'sha256', $issuer );
+		}
+
+		// While an override is active, retain evidence only for the unchanged database
+		// issuer. Once it is active again, its fresh discovery result takes precedence.
+		$stored_issuer = $sanitized['issuer'];
+		if ( '' !== $stored_issuer && $stored_issuer !== $issuer
+			&& $stored_issuer === ( $existing_settings['issuer'] ?? '' )
+			&& Secure_OIDC_Login::requires_response_iss( $existing_settings, $stored_issuer ) ) {
+			$sanitized['authorization_response_iss_stored_issuer_hash'] = hash( 'sha256', $stored_issuer );
 		}
 
 		return $sanitized;

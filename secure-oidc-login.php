@@ -250,6 +250,14 @@ class Secure_OIDC_Login {
 	 * @return bool Whether the authorization response must include iss.
 	 */
 	public static function requires_response_iss( array $options, string $issuer ): bool {
+		// An ordinary save or discovery under an override can leave the stored
+		// provider inactive until the environment changes, without another save.
+		if ( isset( $options['authorization_response_iss_stored_issuer_hash'] )
+			&& $issuer === ( $options['issuer'] ?? '' )
+			&& hash( 'sha256', $issuer ) === $options['authorization_response_iss_stored_issuer_hash'] ) {
+			return true;
+		}
+
 		if ( empty( $options['authorization_response_iss_parameter_supported'] ) ) {
 			return false;
 		}

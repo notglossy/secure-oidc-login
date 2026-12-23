@@ -193,9 +193,9 @@ class OIDCRestControllerTest extends OIDCTestCase
         $this->assertFalse($result);
     }
 
-    public function testDiscoveryAcceptsUnicodeAndUnderscoreHostsWhenWordPressAllowsThem(): void
+    public function testDiscoveryAcceptsUnicodeHostsUnderscoresAndExplicitHttpsPortWhenWordPressAllowsThem(): void
     {
-        foreach (['https://münchen.example.com', 'https://login_service.example.com'] as $issuer) {
+        foreach (['https://münchen.example.com', 'https://login_service.example.com', 'https://example.org:443'] as $issuer) {
             $request = $this->createMock(WP_REST_Request::class);
             $request->method('get_param')->willReturn($issuer);
             $this->assertTrue($this->controller->validate_discovery_url_format($issuer, $request, 'discovery_url'));
@@ -210,6 +210,25 @@ class OIDCRestControllerTest extends OIDCTestCase
             $result = $this->controller->discover($request);
             $this->assertInstanceOf(WP_REST_Response::class, $result);
             $this->assertSame($document, $result->get_data());
+        }
+    }
+
+    public function testDiscoveryRejectsFailedOrHostlessWordPressParse(): void
+    {
+        foreach ([
+            ['https://example.org:000443', false],
+            ['https://example.org', ['scheme' => 'https']],
+            ['https://example.org', ['scheme' => 'https', 'host' => '']],
+        ] as [$url, $parsed]) {
+            Functions\when('wp_parse_url')->justReturn($parsed);
+            $request = $this->createMock(WP_REST_Request::class);
+            $request->method('get_param')->willReturn($url);
+
+            $result = $this->controller->discover($request);
+
+            $this->assertInstanceOf(WP_Error::class, $result);
+            $this->assertSame('invalid_url', $result->get_error_code());
+            $this->assertSame(400, $result->get_error_data()['status']);
         }
     }
 

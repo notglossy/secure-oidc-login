@@ -412,10 +412,19 @@ class OIDC_REST_Controller extends WP_REST_Controller {
 			);
 		}
 
+		// WordPress may reject an authority accepted by the endpoint syntax check.
+		$parsed = wp_parse_url( $url );
+		if ( empty( $parsed['host'] ) ) {
+			return new WP_Error(
+				'invalid_url',
+				__( 'Invalid discovery URL format.', 'secure-oidc-login' ),
+				array( 'status' => 400 )
+			);
+		}
+
 		// Check for obviously blocked hosts with clear messages
-		$host          = wp_parse_url( $url )['host'];
 		$blocked_hosts = array( 'localhost', 'localhost.localdomain' );
-		if ( in_array( strtolower( $host ), $blocked_hosts, true ) ) {
+		if ( in_array( strtolower( $parsed['host'] ), $blocked_hosts, true ) ) {
 			return new WP_Error(
 				'localhost_blocked',
 				__( 'Discovery URL cannot point to localhost. For intranet IdPs, use the http_request_host_is_external filter.', 'secure-oidc-login' ),
