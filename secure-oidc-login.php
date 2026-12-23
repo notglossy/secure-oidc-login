@@ -28,19 +28,49 @@ function secure_oidc_login_load_textdomain(): void {
 	load_plugin_textdomain( 'secure-oidc-login', false, dirname( plugin_basename( __FILE__ ) ) . '/languages' );
 }
 
-// Cleanup must also work when the plugin runtime is disabled.
+// Shared with token refresh, including when the runtime is disabled.
+const SECURE_OIDC_REFRESH_LOCK_PREFIX = 'oidc_refresh_lock_';
+
+/** Remove temporary OIDC options for the current site. */
+function secure_oidc_login_cleanup_site(): void {
+	global $wpdb;
+	$wpdb->query(
+		$wpdb->prepare(
+			"DELETE FROM {$wpdb->options} WHERE option_name LIKE %s OR option_name LIKE %s OR option_name LIKE %s",
+			$wpdb->esc_like( '_transient_oidc_' ) . '%',
+			$wpdb->esc_like( '_transient_timeout_oidc_' ) . '%',
+			$wpdb->esc_like( SECURE_OIDC_REFRESH_LOCK_PREFIX ) . '%'
+		)
+	);
+}
+
 register_deactivation_hook(
 	__FILE__,
-	static function () {
-		global $wpdb;
-		$wpdb->query(
-			$wpdb->prepare(
-				"DELETE FROM {$wpdb->options} WHERE option_name LIKE %s OR option_name LIKE %s OR option_name LIKE %s",
-				$wpdb->esc_like( '_transient_oidc_' ) . '%',
-				$wpdb->esc_like( '_transient_timeout_oidc_' ) . '%',
-				$wpdb->esc_like( 'oidc_refresh_lock_' ) . '%'
-			)
+	static function ( bool $network_wide ) {
+		if ( ! $network_wide || ! is_multisite() ) {
+			secure_oidc_login_cleanup_site();
+			return;
+		}
+
+		// WordPress fires the network deactivation hook once, not once per site.
+		$args = array(
+			'network_id' => get_current_network_id(),
+			'fields'     => 'ids',
+			'number'     => 100,
+			'offset'     => 0,
 		);
+		do {
+			$site_ids = get_sites( $args );
+			foreach ( $site_ids as $site_id ) {
+				switch_to_blog( (int) $site_id );
+				try {
+					secure_oidc_login_cleanup_site();
+				} finally {
+					restore_current_blog();
+				}
+			}
+			$args['offset'] += $args['number'];
+		} while ( count( $site_ids ) === $args['number'] );
 	}
 );
 

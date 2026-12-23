@@ -45,9 +45,30 @@ function add_action(string $hook, callable $callback): void
     $GLOBALS['hooks'][$hook][] = $callback;
 }
 
-function add_filter(string $hook, callable $callback): void
+function get_current_network_id(): int
 {
-    add_action($hook, $callback);
+    return 7;
+}
+
+function get_sites(array $args): array
+{
+    if ($args['network_id'] !== 7 || $args['fields'] !== 'ids') {
+        throw new LogicException('Expected site IDs from the current network only.');
+    }
+    return array_slice(range(1, 103), $args['offset'], $args['number']);
+}
+
+function switch_to_blog(int $id): void
+{
+    global $wpdb, $previousTables;
+    $previousTables[] = $wpdb->options;
+    $wpdb->options = $id === 1 ? 'wp_options' : "wp_{$id}_options";
+}
+
+function restore_current_blog(): void
+{
+    global $wpdb, $previousTables;
+    $wpdb->options = array_pop($previousTables);
 }
 
 function esc_html__(string $message, string $domain): string
@@ -83,7 +104,7 @@ if ($scope === 'active') {
         }
         $result[$hook] = ob_get_clean();
     }
-} elseif ($scope === 'deactivate') {
+} elseif (in_array($scope, ['deactivate', 'deactivate-network'], true)) {
     $wpdb = new class {
         public string $options = 'wp_2_options';
         public array $queries = [];
@@ -103,7 +124,10 @@ if ($scope === 'active') {
             $this->queries[] = $sql;
         }
     };
-    $deactivation[$plugin]();
+    $previousTables = [];
+    $deactivation[$plugin]($scope === 'deactivate-network');
+    $result['currentTable'] = $wpdb->options;
+    $result['switchDepth'] = count($previousTables);
     $result['queries'] = $wpdb->queries;
 } else {
     $result['refusal'] = '';

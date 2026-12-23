@@ -57,8 +57,22 @@ class OIDCMultisiteTest extends TestCase
         $this->assertStringContainsString('DELETE FROM wp_2_options', $query);
         $this->assertStringContainsString('\_transient\_oidc\_%', $query);
         $this->assertStringContainsString('\_transient\_timeout\_oidc\_%', $query);
-        $this->assertStringContainsString('oidc\_refresh\_lock\_%', $query);
+        $prefix = addcslashes(\OIDC_Token_Refresh::REFRESH_LOCK_PREFIX, '_%\\');
+        $this->assertStringContainsString($prefix . '%', $query);
         $this->assertStringNotContainsString('secure_oidc_login_settings', $query);
+    }
+
+    public function testNetworkDeactivationCleansEverySiteAndRestoresOriginalSite(): void
+    {
+        $result = $this->loadPlugin('super-admin', 'deactivate-network');
+        $this->assertSame('wp_2_options', $result['currentTable']);
+        $this->assertSame(0, $result['switchDepth']);
+        $this->assertCount(103, $result['queries']);
+        foreach ($result['queries'] as $index => $query) {
+            $id = $index + 1;
+            $table = $id === 1 ? 'wp_options' : "wp_{$id}_options";
+            $this->assertStringContainsString("DELETE FROM $table ", $query);
+        }
     }
 
     private function assertSingleSiteMessage(string $message): void
