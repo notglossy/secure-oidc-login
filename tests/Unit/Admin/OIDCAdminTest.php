@@ -1957,6 +1957,32 @@ class OIDCAdminTest extends OIDCTestCase
         $this->assertTrue($result['authorization_response_iss_parameter_supported']);
     }
 
+    public function testLegacyEnvironmentOnlyIssuerIsBoundOnFirstSave(): void
+    {
+        $environment = $this->isolateEndpointEnvironment(null);
+        $settings = ['issuer' => '', 'authorization_response_iss_parameter_supported' => true];
+        Functions\when('get_option')->alias(static function () use (&$settings) {
+            return $settings;
+        });
+        $_POST['_wpnonce'] = 'valid-nonce';
+
+        try {
+            $manual = $this->admin->sanitize_settings(['issuer' => 'https://manual.example.com']);
+            $this->assertFalse($manual['authorization_response_iss_parameter_supported']);
+
+            putenv('SECURE_OIDC_ISSUER=https://original.example.com');
+            $settings = $this->admin->sanitize_settings([]);
+            $this->assertSame('', $settings['issuer']);
+            $this->assertTrue($settings['authorization_response_iss_parameter_supported']);
+
+            putenv('SECURE_OIDC_ISSUER=https://replacement.example.com');
+            $this->assertFalse($this->admin->sanitize_settings([])['authorization_response_iss_parameter_supported']);
+        } finally {
+            unset($_POST['_wpnonce']);
+            $this->restoreEndpointEnvironment($environment);
+        }
+    }
+
     /**
      * @covers Secure_OIDC_Login::requires_response_iss
      */

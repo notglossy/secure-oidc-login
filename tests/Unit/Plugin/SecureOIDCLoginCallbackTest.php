@@ -30,10 +30,11 @@ class SecureOIDCLoginCallbackTest extends OIDCTestCase
     public function testMissingIssUsesCurrentProviderWithoutAnotherSave(
         bool $tagged,
         ?string $override,
-        string $expectedError
+        string $expectedError,
+        string $storedIssuer = 'https://stored.example.com'
     ): void {
         $options = [
-            'issuer' => 'https://stored.example.com',
+            'issuer' => $storedIssuer,
             'authorization_response_iss_parameter_supported' => true,
         ];
         if ($tagged) {
@@ -69,6 +70,7 @@ class SecureOIDCLoginCallbackTest extends OIDCTestCase
     public static function missingIssuerProvider(): iterable
     {
         yield 'legacy provider' => [false, null, 'issuer_mismatch'];
+        yield 'legacy environment-only provider' => [false, 'https://override.example.com', 'issuer_mismatch', ''];
         yield 'legacy provider replaced' => [false, 'https://override.example.com', 'idp_error'];
         yield 'discovered override' => [true, 'https://override.example.com', 'issuer_mismatch'];
         yield 'override changed' => [true, 'https://third.example.com', 'idp_error'];

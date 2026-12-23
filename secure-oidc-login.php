@@ -254,9 +254,11 @@ class Secure_OIDC_Login {
 			return false;
 		}
 
-		// Before discovery was tagged, the flag belonged to the stored issuer.
+		// Legacy environment-only sites stored an empty issuer. Keep requiring iss
+		// for that override until the next save binds the flag to its issuer hash.
 		if ( ! isset( $options['authorization_response_iss_issuer_hash'] ) ) {
-			return $issuer === ( $options['issuer'] ?? '' );
+			$stored = $options['issuer'] ?? '';
+			return $issuer === ( '' === $stored ? self::get_setting( 'issuer' ) : $stored );
 		}
 
 		return hash( 'sha256', $issuer ) === $options['authorization_response_iss_issuer_hash'];
