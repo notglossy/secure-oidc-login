@@ -451,17 +451,21 @@ Each WordPress account is linked to one identity, using the `sub` claim from you
 
 If you move to a new provider, or yours starts issuing new `sub` values, reset the links so users can be linked again by verified email:
 
-1. Stay signed in to WordPress as an administrator.
-2. Save the new provider's settings under **Settings > OIDC Auth**.
-3. Click **Reset Identity Links** at the bottom of that page. On multisite, only network administrators can do this, and it covers the whole network.
-4. Test the new sign-in in a private window before you sign out.
+1. Pick a quiet time, have the new provider's settings ready, and stay signed in to WordPress as an administrator.
+2. Click **Reset Identity Links** at the bottom of **Settings > OIDC Auth**. On multisite, only network administrators can do this, and it covers the whole network.
+3. Save the new provider's settings straight away. On multisite, do this for every site that used the old provider, because a sign-in through it links the account to the old identity again.
+4. Check that **Linked accounts** is 0. If someone signed in through the old provider in the meantime, reset again.
+5. Test the new sign-in in a private window before you sign out.
 
-> **Warning:** If you skip the reset, existing users, administrators included, cannot sign in with SSO. With "Disable Native Login" enabled, you would then need WP-CLI or the emergency bypass to get back in.
+Reset before you save, not after. A new provider can reuse a `sub` value that belonged to someone else at the old one, and until the reset that person would be signed in to the wrong account.
+
+> **Warning:** If you skip the reset, existing users, administrators included, may not be able to sign in with SSO. With "Disable Native Login" enabled, you would then need WP-CLI or the emergency bypass to get back in.
 
 Before you reset:
 
+- Keep **Require Verified Email** enabled, and confirm that the new provider sends `email_verified`. Without it, anyone who enters a matching email address at the provider can claim the account.
 - Check that WordPress email addresses are up to date. The plugin does not sync them from the provider, so a user whose address differs is not matched to their existing account.
-- With automatic token refresh enabled, users who are signed in at the time may need to sign in again once their access token expires.
+- Sessions that are already open stay open, and a back-channel logout may not end them until the user has signed in again. With automatic token refresh enabled, those users may need to sign in again once their access token expires.
 
 With WP-CLI, reset one user with:
 

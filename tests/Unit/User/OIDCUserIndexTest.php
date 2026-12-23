@@ -443,14 +443,14 @@ class OIDCUserIndexTest extends OIDCTestCase
      *
      * @dataProvider unlinkAllUsersProvider
      *
-     * @param int       $linked   Number of linked users.
+     * @param int|null  $linked   Number of linked users, or null if the count fails.
      * @param bool      $deleted  Result of the delete.
      * @param int|false $expected Expected return value.
      */
-    public function testUnlinkAllUsers(int $linked, bool $deleted, int|false $expected): void
+    public function testUnlinkAllUsers(?int $linked, bool $deleted, int|false $expected): void
     {
         $GLOBALS['wpdb'] = new \wpdb();
-        $GLOBALS['wpdb']->var = (string) $linked;
+        $GLOBALS['wpdb']->var = null === $linked ? null : (string) $linked;
         Functions\expect('delete_metadata')
             ->times($linked > 0 ? 1 : 0)
             ->with('user', 0, 'oidc_subject', '', true)
@@ -465,7 +465,7 @@ class OIDCUserIndexTest extends OIDCTestCase
     /**
      * Linked user counts, delete outcomes and expected results.
      *
-     * @return array<string, array{int, bool, int|false}>
+     * @return array<string, array{int|null, bool, int|false}>
      */
     public static function unlinkAllUsersProvider(): array
     {
@@ -473,6 +473,7 @@ class OIDCUserIndexTest extends OIDCTestCase
             'links removed' => [3, true, 3],
             'nothing linked' => [0, false, 0],
             'delete failed' => [3, false, false],
+            'count failed' => [null, true, false],
         ];
     }
 }

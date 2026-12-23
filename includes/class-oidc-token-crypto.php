@@ -251,7 +251,7 @@ class OIDC_Token_Crypto {
 		$from_config = defined( 'AUTH_KEY' ) && defined( 'AUTH_SALT' ) && AUTH_KEY . AUTH_SALT === $salt;
 
 		if ( ! $from_config && ! has_filter( 'salt' ) ) {
-			self::log_error( 'AUTH_KEY and AUTH_SALT are not set to unique values in wp-config.php, so the token encryption key is stored in the database. Set them to protect stored tokens.' );
+			self::log_error( 'The token encryption key does not come from AUTH_KEY and AUTH_SALT in wp-config.php and may be stored in the database. Set both to unique values to protect stored tokens.' );
 		}
 	}
 }

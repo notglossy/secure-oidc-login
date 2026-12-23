@@ -1052,13 +1052,13 @@ class OIDC_Admin {
 		$confirm = __( 'Reset all identity links? Each account will be linked to whoever next signs in with its email address. Users whose email at the identity provider differs from their WordPress email will not get their existing account back automatically.', 'secure-oidc-login' );
 		?>
 		<h2><?php esc_html_e( 'Identity Links', 'secure-oidc-login' ); ?></h2>
-		<p><?php esc_html_e( 'Each WordPress account is linked to one identity at your identity provider. After changing provider, save the new settings and then reset the links before you sign out. Otherwise existing users, including you, cannot sign in with SSO.', 'secure-oidc-login' ); ?></p>
+		<p><?php esc_html_e( 'Each WordPress account is linked to one identity at your identity provider. When you change provider, reset the links and then save the new settings before you sign out. Otherwise existing users, including you, may not be able to sign in with SSO.', 'secure-oidc-login' ); ?></p>
 		<p>
 			<?php
 			printf(
 				/* translators: %s: number of linked accounts */
 				esc_html__( 'Linked accounts: %s', 'secure-oidc-login' ),
-				'<strong>' . esc_html( number_format_i18n( $count ) ) . '</strong>'
+				'<strong>' . esc_html( false === $count ? '?' : number_format_i18n( $count ) ) . '</strong>'
 			);
 			?>
 		</p>

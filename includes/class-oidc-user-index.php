@@ -183,17 +183,20 @@ class OIDC_User_Index {
 	 *
 	 * On multisite this covers the whole network, because user meta is shared.
 	 *
-	 * @return int Number of linked accounts.
+	 * @return int|false Number of linked accounts, or false if the query failed.
 	 */
-	public static function count_linked_users(): int {
+	public static function count_linked_users(): int|false {
 		global $wpdb;
 
-		return (int) $wpdb->get_var(
+		$count = $wpdb->get_var(
 			$wpdb->prepare(
 				"SELECT COUNT(DISTINCT user_id) FROM {$wpdb->usermeta} WHERE meta_key = %s",
 				self::LEGACY_SUBJECT_META_KEY
 			)
 		);
+
+		// COUNT() always returns a row, so null means the query failed.
+		return null === $count ? false : (int) $count;
 	}
 
 	/**
@@ -208,8 +211,8 @@ class OIDC_User_Index {
 	public static function unlink_all_users(): int|false {
 		$count = self::count_linked_users();
 
-		if ( 0 === $count ) {
-			return 0;
+		if ( ! $count ) {
+			return $count;
 		}
 
 		// delete_metadata() with $delete_all also clears the affected user meta caches.
