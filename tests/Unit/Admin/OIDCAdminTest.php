@@ -1842,4 +1842,131 @@ class OIDCAdminTest extends OIDCTestCase
 
         $this->assertTrue($result['authorization_response_iss_parameter_supported']);
     }
+
+    /**
+     * Test a permitted, confirmed request resets the links and redirects.
+     */
+    public function testIdentityLinkResetUnlinksUsers(): void
+    {
+        $outcome = null;
+        $this->stubIdentityLinkReset();
+        Functions\when('set_transient')->alias(function ($key, $value) use (&$outcome) {
+            $outcome = [$key, $value];
+            return true;
+        });
+        Functions\expect('delete_metadata')->once()->andReturn(true);
+
+        $this->assertSame('redirect', $this->runIdentityLinkReset());
+        $this->assertSame(['secure_oidc_identity_links_reset', ['count' => 5]], $outcome);
+    }
+
+    /**
+     * Test a request with an invalid nonce changes nothing.
+     */
+    public function testIdentityLinkResetRequiresNonce(): void
+    {
+        $this->stubIdentityLinkReset();
+        Functions\when('wp_verify_nonce')->justReturn(false);
+        Functions\expect('delete_metadata')->never();
+
+        $this->assertSame('denied', $this->runIdentityLinkReset());
+    }
+
+    /**
+     * Test site administrators cannot reset links on multisite, where user
+     * meta is shared with super admins and every other site.
+     */
+    public function testIdentityLinkResetNeedsNetworkAdminOnMultisite(): void
+    {
+        $this->stubIdentityLinkReset();
+        Functions\when('is_multisite')->justReturn(true);
+        Functions\when('current_user_can')->alias(fn($cap) => 'manage_options' === $cap);
+        Functions\expect('delete_metadata')->never();
+
+        $this->assertSame('denied', $this->runIdentityLinkReset());
+        $this->assertStringNotContainsString('Reset Identity Links', $this->renderSettingsPage());
+    }
+
+    /**
+     * Test the settings page shows the button, disabled when nothing is linked.
+     */
+    public function testSettingsPageShowsIdentityLinkReset(): void
+    {
+        $this->stubIdentityLinkReset();
+
+        $html = $this->renderSettingsPage();
+        $this->assertStringContainsString('value="secure_oidc_reset_identity_links"', $html);
+        $this->assertStringContainsString('<strong>5</strong>', $html);
+        $this->assertStringNotContainsString(' disabled>', $html);
+
+        $GLOBALS['wpdb']->var = '0';
+        $this->assertStringContainsString(' disabled>', $this->renderSettingsPage());
+    }
+
+    /**
+     * Test the notice after a reset reports success or failure.
+     */
+    public function testAdminNoticesReportIdentityLinkReset(): void
+    {
+        $this->stubIdentityLinkReset();
+        Functions\when('delete_transient')->justReturn(true);
+        $_GET['page'] = 'secure-oidc-login';
+
+        foreach ([5 => 'notice-success', 0 => 'notice-success', -1 => 'notice-error'] as $count => $class) {
+            Functions\when('get_transient')->alias(
+                fn($key) => 'secure_oidc_identity_links_reset' === $key ? ['count' => $count < 0 ? false : $count] : false
+            );
+            ob_start();
+            $this->admin->admin_notices();
+            $this->assertStringContainsString($class, (string) ob_get_clean());
+        }
+
+        unset($_GET['page']);
+    }
+
+    /**
+     * Stub the environment for the identity link reset, with 5 linked users.
+     */
+    private function stubIdentityLinkReset(): void
+    {
+        $GLOBALS['wpdb'] = new \wpdb();
+        $GLOBALS['wpdb']->var = '5';
+        $_POST['_wpnonce'] = 'nonce';
+        Functions\stubs([
+            'is_multisite' => false,
+            'get_current_user_id' => 1,
+            'number_format_i18n' => static fn($number) => (string) $number,
+            'admin_url' => static fn($path = '') => 'https://example.com/wp-admin/' . $path,
+            'wp_nonce_field' => null,
+        ]);
+        Functions\when('submit_button')->justReturn(null);
+        // Throw where WordPress would end the request.
+        Functions\when('wp_die')->alias(fn() => throw new \RuntimeException('denied'));
+        Functions\when('wp_safe_redirect')->alias(fn() => throw new \RuntimeException('redirect'));
+    }
+
+    /**
+     * Run the reset handler and report how the request ended.
+     */
+    private function runIdentityLinkReset(): string
+    {
+        try {
+            $this->admin->handle_identity_link_reset();
+        } catch (\RuntimeException $e) {
+            return $e->getMessage();
+        } finally {
+            unset($_POST['_wpnonce']);
+        }
+        return 'returned';
+    }
+
+    /**
+     * Render the settings page to a string.
+     */
+    private function renderSettingsPage(): string
+    {
+        ob_start();
+        $this->admin->render_settings_page();
+        return (string) ob_get_clean();
+    }
 }

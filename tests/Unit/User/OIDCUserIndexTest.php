@@ -437,4 +437,42 @@ class OIDCUserIndexTest extends OIDCTestCase
         $this->assertSame([[7, OIDC_User_Index::sid_index_key($sid_hash), '1']], $updated);
         $this->assertSame([[7, OIDC_User_Index::sid_index_key($sid_hash)]], $deleted);
     }
+
+    /**
+     * Test unlink_all_users removes the authoritative rows of every user.
+     *
+     * @dataProvider unlinkAllUsersProvider
+     *
+     * @param int       $linked   Number of linked users.
+     * @param bool      $deleted  Result of the delete.
+     * @param int|false $expected Expected return value.
+     */
+    public function testUnlinkAllUsers(int $linked, bool $deleted, int|false $expected): void
+    {
+        $GLOBALS['wpdb'] = new \wpdb();
+        $GLOBALS['wpdb']->var = (string) $linked;
+        Functions\expect('delete_metadata')
+            ->times($linked > 0 ? 1 : 0)
+            ->with('user', 0, 'oidc_subject', '', true)
+            ->andReturn($deleted);
+
+        $result = OIDC_User_Index::unlink_all_users();
+        unset($GLOBALS['wpdb']);
+
+        $this->assertSame($expected, $result);
+    }
+
+    /**
+     * Linked user counts, delete outcomes and expected results.
+     *
+     * @return array<string, array{int, bool, int|false}>
+     */
+    public static function unlinkAllUsersProvider(): array
+    {
+        return [
+            'links removed' => [3, true, 3],
+            'nothing linked' => [0, false, 0],
+            'delete failed' => [3, false, false],
+        ];
+    }
 }

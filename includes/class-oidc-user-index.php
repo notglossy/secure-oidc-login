@@ -179,6 +179,44 @@ class OIDC_User_Index {
 	}
 
 	/**
+	 * Count the accounts that are linked to an OIDC identity.
+	 *
+	 * On multisite this covers the whole network, because user meta is shared.
+	 *
+	 * @return int Number of linked accounts.
+	 */
+	public static function count_linked_users(): int {
+		global $wpdb;
+
+		return (int) $wpdb->get_var(
+			$wpdb->prepare(
+				"SELECT COUNT(DISTINCT user_id) FROM {$wpdb->usermeta} WHERE meta_key = %s",
+				self::LEGACY_SUBJECT_META_KEY
+			)
+		);
+	}
+
+	/**
+	 * Remove the identity link from every account.
+	 *
+	 * Only the authoritative rows are deleted. Index rows left behind are
+	 * harmless: find_user_by_subject() verifies each one against the
+	 * authoritative row and removes it on the first miss.
+	 *
+	 * @return int|false Number of accounts that were linked, or false on failure.
+	 */
+	public static function unlink_all_users(): int|false {
+		$count = self::count_linked_users();
+
+		if ( 0 === $count ) {
+			return 0;
+		}
+
+		// delete_metadata() with $delete_all also clears the affected user meta caches.
+		return delete_metadata( 'user', 0, self::LEGACY_SUBJECT_META_KEY, '', true ) ? $count : false;
+	}
+
+	/**
 	 * Find a WordPress user by the hash of their IdP session ID.
 	 *
 	 * Same strategy as find_user_by_subject(): indexed key first, verified

@@ -449,16 +449,24 @@ add_action('secure_oidc_login_user_created', function($user_id, $claims) {
 
 Each WordPress account is linked to one identity, using the `sub` claim from your identity provider. A sign-in with the same email but a different `sub` is refused, because email addresses can be reassigned to someone else.
 
-If you move to a new provider, or yours starts issuing new `sub` values, reset the links so users can be linked again by verified email. For one user:
+If you move to a new provider, or yours starts issuing new `sub` values, reset the links so users can be linked again by verified email:
+
+1. Stay signed in to WordPress as an administrator.
+2. Save the new provider's settings under **Settings > OIDC Auth**.
+3. Click **Reset Identity Links** at the bottom of that page. On multisite, only network administrators can do this, and it covers the whole network.
+4. Test the new sign-in in a private window before you sign out.
+
+> **Warning:** If you skip the reset, existing users, administrators included, cannot sign in with SSO. With "Disable Native Login" enabled, you would then need WP-CLI or the emergency bypass to get back in.
+
+Before you reset:
+
+- Check that WordPress email addresses are up to date. The plugin does not sync them from the provider, so a user whose address differs is not matched to their existing account.
+- With automatic token refresh enabled, users who are signed in at the time may need to sign in again once their access token expires.
+
+With WP-CLI, reset one user with:
 
 ```bash
 wp user meta delete <user> oidc_subject
-```
-
-For all users:
-
-```bash
-wp user list --field=ID | xargs -I{} wp user meta delete {} oidc_subject
 ```
 
 ## Security Considerations

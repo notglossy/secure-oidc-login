@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- "Reset Identity Links" button on the settings page, for linking accounts again after changing identity provider. On multisite it is limited to network administrators (#104)
+
 ### Security
 - "Disable Native Login" now blocks normal account passwords over XML-RPC and any other API login. Only application passwords are let through. Regression in 1.4.0-beta (#102)
 - Blocked logins get the same error whether or not the password was correct (#102)
@@ -19,7 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Upgrade notes
 - Tokens stored by earlier versions can no longer be read. With automatic token refresh enabled, users sign in again once their current access token expires.
 - Old tokens stay in the database until each user's next login. To remove them now, delete the `wp_usermeta` rows whose `meta_value` starts with `enc:v2:`.
-- If you change identity provider, or your provider issues new `sub` values, existing links must be reset first. See "Changing Identity Provider" in the README.
+- If you change identity provider, or your provider issues new `sub` values, existing links must be reset with the new "Reset Identity Links" button. See "Changing Identity Provider" in the README.
 
 ## [1.4.0] - 2026-10-10
 

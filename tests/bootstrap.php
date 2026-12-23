@@ -67,10 +67,13 @@ if (!class_exists('wpdb')) {
     class wpdb
     {
         public $options = 'wp_options';
+        public $usermeta = 'wp_usermeta';
         public $queries = [];
         public $last_args = [];
         public function esc_like($s) { return addcslashes($s, '_%'); }
         public function prepare($q, ...$a) { $this->last_args = $a; return $q; }
+        public $var = null;
+        public function get_var($q) { $this->queries[] = $q; return $this->var; }
         public function query($q) { $this->queries[] = $q; return 1; }
     }
 }
