@@ -301,6 +301,25 @@ class OIDC_Token_Manager {
 	}
 
 	/**
+	 * Clear all OIDC tokens for every user.
+	 *
+	 * @return void
+	 */
+	public function clear_all_tokens(): void {
+		$keys = array(
+			self::META_ACCESS_TOKEN,
+			self::META_ID_TOKEN,
+			self::META_REFRESH_TOKEN,
+			self::META_EXPIRES_AT,
+			self::META_REFRESH_TOKEN_HASH,
+		);
+
+		foreach ( $keys as $key ) {
+			delete_metadata( 'user', 0, $key, '', true );
+		}
+	}
+
+	/**
 	 * Generate a hash of a token for comparison/storage.
 	 *
 	 * Uses SHA-256 for fast, secure hashing suitable for comparison.

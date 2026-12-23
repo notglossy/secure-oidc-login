@@ -1844,7 +1844,8 @@ class OIDCAdminTest extends OIDCTestCase
     }
 
     /**
-     * Test a permitted, confirmed request resets the links and redirects.
+     * Test a permitted, confirmed request signs out the other linked users,
+     * resets the links and redirects.
      */
     public function testIdentityLinkResetUnlinksUsers(): void
     {
@@ -1854,10 +1855,37 @@ class OIDCAdminTest extends OIDCTestCase
             $outcome = [$key, $value];
             return true;
         });
-        Functions\expect('delete_metadata')->once()->andReturn(true);
+        $GLOBALS['wpdb']->col = ['1', '7', '9'];
+        \WP_Session_Tokens::reset();
+        // Users must be signed out while they are still linked.
+        $signed_out = [];
+        Functions\when('delete_metadata')->alias(function ($type, $id, $key) use (&$signed_out) {
+            $signed_out[$key] = \WP_Session_Tokens::$destroyed_user_ids;
+            return true;
+        });
 
         $this->assertSame('redirect', $this->runIdentityLinkReset());
         $this->assertSame(['secure_oidc_identity_links_reset', ['count' => 5]], $outcome);
+        $this->assertSame([7, 9], $signed_out['oidc_subject'], 'Everyone but the current user (1) is signed out');
+        $this->assertArrayHasKey('oidc_refresh_token', $signed_out);
+    }
+
+    /**
+     * Test nothing is unlinked when the linked accounts cannot be read.
+     */
+    public function testIdentityLinkResetStopsWhenLinkedUsersCannotBeRead(): void
+    {
+        $outcome = null;
+        $this->stubIdentityLinkReset();
+        Functions\when('set_transient')->alias(function ($key, $value) use (&$outcome) {
+            $outcome = $value;
+            return true;
+        });
+        $GLOBALS['wpdb']->last_error = 'server has gone away';
+        Functions\expect('delete_metadata')->never();
+
+        $this->assertSame('redirect', $this->runIdentityLinkReset());
+        $this->assertSame(['count' => false], $outcome);
     }
 
     /**

@@ -123,8 +123,9 @@ class OIDC_Admin {
 	/**
 	 * Handle the identity link reset form submission.
 	 *
-	 * Removes the link between every WordPress account and its OIDC identity, so
-	 * accounts can be linked again after changing identity provider.
+	 * Signs out every linked account except the current one, then removes the
+	 * link between each account and its OIDC identity, so accounts can be linked
+	 * again after changing identity provider.
 	 * This is called via admin-post.php action handler.
 	 */
 	public function handle_identity_link_reset(): void {
@@ -137,7 +138,9 @@ class OIDC_Admin {
 			wp_die( esc_html__( 'Security verification failed. Please try again.', 'secure-oidc-login' ) );
 		}
 
-		$count = OIDC_User_Index::unlink_all_users();
+		// Sign out first: a back-channel logout can no longer find these users once
+		// they are unlinked, and an interrupted reset can simply be run again.
+		$count = $this->sign_out_linked_users() ? OIDC_User_Index::unlink_all_users() : false;
 
 		error_log(
 			false === $count
@@ -150,6 +153,31 @@ class OIDC_Admin {
 
 		wp_safe_redirect( admin_url( 'options-general.php?page=secure-oidc-login' ) );
 		exit;
+	}
+
+	/**
+	 * Sign out every linked account except the current user's.
+	 *
+	 * The current user keeps their session so they can finish changing provider.
+	 * Stored tokens are cleared for everyone, them included, because a refresh
+	 * at the new provider would fail and sign them out part-way through.
+	 *
+	 * @return bool False if the linked accounts could not be read.
+	 */
+	private function sign_out_linked_users(): bool {
+		$user_ids = OIDC_User_Index::get_linked_user_ids();
+
+		if ( false === $user_ids ) {
+			return false;
+		}
+
+		foreach ( array_diff( $user_ids, array( get_current_user_id() ) ) as $user_id ) {
+			WP_Session_Tokens::get_instance( $user_id )->destroy_all();
+		}
+
+		( new OIDC_Token_Manager() )->clear_all_tokens();
+
+		return true;
 	}
 
 	/**
@@ -1049,10 +1077,10 @@ class OIDC_Admin {
 		}
 
 		$count   = OIDC_User_Index::count_linked_users();
-		$confirm = __( 'Reset all identity links? Each account will be linked to whoever next signs in with its email address. Users whose email at the identity provider differs from their WordPress email will not get their existing account back automatically.', 'secure-oidc-login' );
+		$confirm = __( 'Reset all identity links? This cannot be undone. Everyone who is linked will be signed out, except you. Each account will be linked to whoever next signs in with its email address. Users whose email at the identity provider differs from their WordPress email will not get their existing account back automatically.', 'secure-oidc-login' );
 		?>
 		<h2><?php esc_html_e( 'Identity Links', 'secure-oidc-login' ); ?></h2>
-		<p><?php esc_html_e( 'Each WordPress account is linked to one identity at your identity provider. When you change provider, reset the links and then save the new settings before you sign out. Otherwise existing users, including you, may not be able to sign in with SSO.', 'secure-oidc-login' ); ?></p>
+		<p><?php esc_html_e( 'Each WordPress account is linked to one identity at your identity provider. When you change provider or its issuer URL, reset the links and then save the new settings before you sign out. Otherwise existing users, including you, may not be able to sign in with SSO.', 'secure-oidc-login' ); ?></p>
 		<p>
 			<?php
 			printf(
@@ -1531,7 +1559,7 @@ class OIDC_Admin {
 					} else {
 						printf(
 							/* translators: %s: number of accounts */
-							esc_html__( 'Identity links reset. Accounts affected: %s', 'secure-oidc-login' ),
+							esc_html__( 'Identity links reset and users signed out. Accounts affected: %s', 'secure-oidc-login' ),
 							esc_html( number_format_i18n( $link_reset['count'] ) )
 						);
 					}

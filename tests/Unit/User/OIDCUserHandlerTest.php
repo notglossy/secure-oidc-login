@@ -527,10 +527,13 @@ class OIDCUserHandlerTest extends OIDCTestCase
 
         // update_user_meta() reports false (nothing to write) ...
         Functions\when('update_user_meta')->justReturn(false);
-        // ... but both values are already stored, so both read back successfully.
+        // ... but every value is already stored, so all of them read back successfully.
         Functions\when('get_user_meta')->alias(function($user_id, $key, $single = false) use ($claims) {
             if ($key === 'oidc_subject') {
                 return $single ? $claims['sub'] : [$claims['sub']];
+            }
+            if ($key === 'oidc_issuer') {
+                return $claims['iss'];
             }
             if ($key === 'oidc_created') {
                 return $single ? '1' : ['1'];
@@ -717,6 +720,107 @@ class OIDCUserHandlerTest extends OIDCTestCase
 
         $this->assertInstanceOf(WP_Error::class, $result);
         $this->assertSame('oidc_account_already_linked', $result->get_error_code());
+    }
+
+    /**
+     * Test the same subject from another issuer does not open the account (#104).
+     */
+    public function testSubjectFromAnotherIssuerDoesNotResolve(): void
+    {
+        $meta = $this->fakeUserMeta([7 => ['oidc_subject' => '1001', 'oidc_issuer' => 'https://old.example.com']]);
+        Functions\when('get_user_by')->justReturn(new WP_User(42, 'bob', 'bob@example.com'));
+        $claims = ['sub' => '1001', 'iss' => 'https://new.example.com', 'email' => 'bob@example.com', 'email_verified' => true];
+
+        // Links by email instead, and the next login finds that link although
+        // both accounts share a subject.
+        $this->assertSame(42, $this->handler->get_or_create_user($claims)->ID);
+        $this->assertSame('https://new.example.com', $meta[42]['oidc_issuer']);
+        Functions\when('get_user_by')->justReturn(false);
+        $this->assertSame(42, $this->handler->get_or_create_user($claims)->ID);
+
+        // The original owner still resolves at the old issuer.
+        $claims['iss'] = 'https://old.example.com';
+        $this->assertSame(7, $this->handler->get_or_create_user($claims)->ID);
+    }
+
+    /**
+     * Test an account linked at another issuer is not relinked by email, even
+     * when the subject is the same.
+     */
+    public function testAccountLinkedAtAnotherIssuerIsNotRelinked(): void
+    {
+        $this->fakeUserMeta([7 => ['oidc_subject' => '1001', 'oidc_issuer' => 'https://old.example.com']]);
+        Functions\when('get_user_by')->justReturn(new WP_User(7, 'alice', 'alice@example.com'));
+
+        $result = $this->handler->get_or_create_user(
+            ['sub' => '1001', 'iss' => 'https://new.example.com', 'email' => 'alice@example.com', 'email_verified' => true]
+        );
+
+        $this->assertInstanceOf(WP_Error::class, $result);
+        $this->assertSame('oidc_account_already_linked', $result->get_error_code());
+    }
+
+    /**
+     * Test a link from an earlier version still works and gains its issuer.
+     * UserInfo cannot choose which issuer that is.
+     */
+    public function testLinkWithoutIssuerIsBoundOnLogin(): void
+    {
+        $meta = $this->fakeUserMeta([7 => ['oidc_subject' => '1001']]);
+        $claims = ['sub' => '1001', 'iss' => 'https://idp.example.com', 'email' => 'alice@example.com'];
+
+        $user = $this->handler->get_or_create_user($claims, ['sub' => '1001', 'iss' => 'https://evil.example.com']);
+
+        $this->assertSame(7, $user->ID);
+        $this->assertSame('https://idp.example.com', $meta[7]['oidc_issuer']);
+    }
+
+    /**
+     * Test an issuer left behind without a subject does not block linking.
+     */
+    public function testLeftoverIssuerDoesNotBlockLinking(): void
+    {
+        $meta = $this->fakeUserMeta([7 => ['oidc_issuer' => 'https://old.example.com']]);
+        Functions\when('get_user_by')->justReturn(new WP_User(7, 'alice', 'alice@example.com'));
+
+        $user = $this->handler->get_or_create_user(
+            ['sub' => '1001', 'iss' => 'https://new.example.com', 'email' => 'alice@example.com', 'email_verified' => true]
+        );
+
+        $this->assertSame(7, $user->ID);
+        $this->assertSame('https://new.example.com', $meta[7]['oidc_issuer']);
+    }
+
+    /**
+     * Back the user meta functions with an in-memory store.
+     *
+     * @param array<int, array<string, string>> $rows Meta values by user ID and key.
+     * @return \ArrayObject<int, array<string, string>> The live store.
+     */
+    private function fakeUserMeta(array $rows): \ArrayObject
+    {
+        $meta = new \ArrayObject($rows);
+        Functions\when('get_user_meta')->alias(fn($id, $key, $single = false) => $meta[$id][$key] ?? '');
+        Functions\when('update_user_meta')->alias(function ($id, $key, $value) use ($meta) {
+            $meta[$id] = [$key => $value] + ($meta[$id] ?? []);
+            return true;
+        });
+        Functions\when('delete_user_meta')->alias(function ($id, $key) use ($meta) {
+            $meta[$id] = array_diff_key($meta[$id] ?? [], [$key => 1]);
+            return true;
+        });
+        Functions\when('get_users')->alias(function ($args) use ($meta) {
+            $found = [];
+            foreach ($meta as $id => $values) {
+                $value = $values[$args['meta_key']] ?? null;
+                if (null !== $value && $value === ($args['meta_value'] ?? $value)) {
+                    $found[] = new WP_User($id, 'user' . $id, 'user' . $id . '@example.com');
+                }
+            }
+            return array_slice($found, 0, $args['number'] ?? null);
+        });
+
+        return $meta;
     }
 
     /**

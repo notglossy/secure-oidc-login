@@ -74,6 +74,9 @@ if (!class_exists('wpdb')) {
         public function prepare($q, ...$a) { $this->last_args = $a; return $q; }
         public $var = null;
         public function get_var($q) { $this->queries[] = $q; return $this->var; }
+        public $col = [];
+        public $last_error = '';
+        public function get_col($q) { $this->queries[] = $q; return $this->col; }
         public function query($q) { $this->queries[] = $q; return 1; }
     }
 }

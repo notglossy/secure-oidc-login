@@ -81,15 +81,20 @@ class OIDC_User_Handler {
 		// It never changes for a user, even if they change email/username at the IdP
 		$subject = isset( $claims['sub'] ) ? $claims['sub'] : null;
 
+		// SECURITY: Taken from the validated ID token, never from UserInfo.
+		$issuer = (string) ( $id_token_claims['iss'] ?? '' );
+
 		if ( empty( $subject ) ) {
 			return new WP_Error( 'oidc_error', __( 'Missing subject claim in token.', 'secure-oidc-login' ) );
 		}
 
 		// Step 1: Try to find user by their OIDC subject identifier (stored in oidc_subject user meta)
-		// This is the most reliable lookup method as 'sub' is guaranteed unique and immutable
-		$user = $this->get_user_by_oidc_subject( $subject );
+		// This is the most reliable lookup method as 'sub' is unique and immutable at its issuer
+		$user = OIDC_User_Index::find_user_by_subject( $subject, $issuer );
 
 		if ( $user ) {
+			OIDC_User_Index::record_missing_issuer( $user->ID, $issuer );
+
 			// Returning user: Update their profile with latest IdP data
 			$this->update_user_from_claims( $user, $claims );
 			return $user;
@@ -169,9 +174,7 @@ class OIDC_User_Handler {
 				// account that already belongs to one identity to another because the
 				// email matches. An administrator can allow it by deleting the user's
 				// oidc_subject meta (see README).
-				$linked_subject = get_user_meta( $user->ID, OIDC_User_Index::LEGACY_SUBJECT_META_KEY, true );
-
-				if ( ! empty( $linked_subject ) && $linked_subject !== $subject ) {
+				if ( OIDC_User_Index::is_linked_to_other_identity( $user->ID, $subject, $issuer ) ) {
 					error_log( sprintf( '[Secure OIDC Login] Refused to link by email: account is already linked to another OIDC identity (user_id: %d)', $user->ID ) );
 
 					return new WP_Error(
@@ -183,7 +186,7 @@ class OIDC_User_Handler {
 				// Link this WordPress account to the OIDC identity
 				// CRITICAL: If metadata storage fails, authentication should fail
 				// Without the oidc_subject link, future logins will fail or create duplicate accounts
-				$subject_stored = OIDC_User_Index::link_subject( $user->ID, $subject );
+				$subject_stored = OIDC_User_Index::link_subject( $user->ID, $subject, $issuer );
 
 				if ( false === $subject_stored ) {
 					$error_msg = sprintf(
@@ -210,7 +213,7 @@ class OIDC_User_Handler {
 			return new WP_Error( 'oidc_error', __( 'User does not exist and automatic user creation is disabled.', 'secure-oidc-login' ) );
 		}
 
-		return $this->create_user( $subject, $claims );
+		return $this->create_user( $subject, $issuer, $claims );
 	}
 
 	/**
@@ -248,26 +251,14 @@ class OIDC_User_Handler {
 	}
 
 	/**
-	 * Find a WordPress user by their OIDC subject identifier.
-	 *
-	 * Runs on every OIDC login. Delegates to OIDC_User_Index so the lookup is
-	 * served by the wp_usermeta meta_key index instead of a meta_value scan.
-	 *
-	 * @param string $subject The OIDC subject identifier.
-	 * @return WP_User|null User object or null if not found.
-	 */
-	private function get_user_by_oidc_subject( string $subject ): ?WP_User {
-		return OIDC_User_Index::find_user_by_subject( $subject );
-	}
-
-	/**
 	 * Create a new WordPress user from OIDC claims.
 	 *
 	 * @param string $subject The OIDC subject identifier.
+	 * @param string $issuer  The validated iss claim value.
 	 * @param array<string, mixed>  $claims  The merged OIDC claims.
 	 * @return WP_User|WP_Error New user object or error.
 	 */
-	private function create_user( string $subject, array $claims ): WP_User|WP_Error {
+	private function create_user( string $subject, string $issuer, array $claims ): WP_User|WP_Error {
 		$username = $this->generate_username( $claims );
 		$email    = $this->get_claim_value( $claims, 'email_claim', 'email' );
 
@@ -305,7 +296,7 @@ class OIDC_User_Handler {
 
 		// Store OIDC metadata for future authentication
 		// CRITICAL: If metadata storage fails, delete the user to prevent orphaned accounts
-		$subject_stored = OIDC_User_Index::link_subject( $user_id, $subject );
+		$subject_stored = OIDC_User_Index::link_subject( $user_id, $subject, $issuer );
 		$created_stored = update_user_meta( $user_id, 'oidc_created', true );
 
 		// update_user_meta() returns false on failure and on no-op; confirm the value is stored.
