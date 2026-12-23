@@ -13,6 +13,7 @@ use Brain\Monkey\Functions;
 use OIDC_Client;
 use OIDC_Rate_Limiter;
 use OIDC_State_Binding;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\PreserveGlobalState;
 use PHPUnit\Framework\Attributes\RunTestsInSeparateProcesses;
 use ReflectionClass;
@@ -103,11 +104,38 @@ class OIDCCallbackTest extends OIDCTestCase
         $this->assertRedirectError('missing_state');
     }
 
+    public static function lockoutExpiryCases(): array
+    {
+        return [
+            'known expiry' => [true],
+            'lockout evicted before expiry lookup' => [false],
+        ];
+    }
+
+    #[DataProvider('lockoutExpiryCases')]
+    public function testThrottledCallbackDiscardsOnlyTheConsumedFlow(bool $hasExpiry): void
+    {
+        $limiter = $this->createMock(OIDC_Rate_Limiter::class);
+        $limiter->expects($this->once())->method('is_rate_limited')->with('callback')->willReturn(true);
+        $limiter->expects($this->once())->method('get_lockout_expiry')->with('callback')
+            ->willReturn($hasExpiry ? time() + 60 : false);
+        $limiter->expects($this->never())->method('record_attempt');
+        (new ReflectionClass($this->plugin))->getProperty('rate_limiter')->setValue($this->plugin, $limiter);
+        $this->expectRejectedExchanges(0);
+
+        $this->startFlow(1);
+        $otherFlow = $this->transients;
+        $this->startFlow(2);
+        $this->assertRedirectError('rate_limited');
+        $this->assertSame($otherFlow, $this->transients);
+    }
+
     private function startFlow(int $number): void
     {
         $state = "state-$number";
         $cookie = "cookie-$number";
         $this->transients['oidc_state_' . $state] = OIDC_State_Binding::hash($cookie);
+        $this->transients['oidc_nonce_' . $state] = "nonce-$number";
         $this->transients['oidc_code_verifier_' . $state] = 'verifier';
         $_GET = ['state' => $state, 'code' => 'bad-code'];
         $_COOKIE[Secure_OIDC_Login::STATE_COOKIE_HOST] = $cookie;

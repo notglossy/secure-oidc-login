@@ -2195,53 +2195,28 @@ class OIDCClientTest extends OIDCTestCase
      */
     public function testDecodeAndVerifyJwtPropagatesJwksErrorOnForcedRefreshFailure(): void
     {
-        // Generate two real RSA keys: sign with A, publish B in the JWKS, so
-        // verification genuinely fails as SignatureInvalidException.
-        $resA = openssl_pkey_new(['private_key_bits' => 2048, 'private_key_type' => OPENSSL_KEYTYPE_RSA]);
-        openssl_pkey_export($resA, $privateKeyA);
-        $resB = openssl_pkey_new(['private_key_bits' => 2048, 'private_key_type' => OPENSSL_KEYTYPE_RSA]);
-        $detailsB = openssl_pkey_get_details($resB);
-
-        $b64url = static fn (string $bytes) => rtrim(strtr(base64_encode($bytes), '+/', '-_'), '=');
-
-        $jwks = ['keys' => [
-            [
-                'kty' => 'RSA',
-                'kid' => 'test-key',
-                'alg' => 'RS256',
-                'use' => 'sig',
-                'n'   => $b64url($detailsB['rsa']['n']),
-                'e'   => $b64url($detailsB['rsa']['e']),
-            ],
-        ]];
-
-        // First fetch (initial JWKS load) succeeds; the forced refresh fails.
+        $published = $this->makeRsaSigningKey('test-key');
+        $signer = $this->makeRsaSigningKey('test-key');
+        $jwks = ['keys' => [$published['jwk']]];
+        $jwt = $this->signRs256Token($this->realJwtLoginClaims(), $signer['private_key'], 'test-key');
         $calls = 0;
-        Functions\when('get_transient')->justReturn(false);
         Functions\when('wp_safe_remote_get')->alias(function () use (&$calls, $jwks) {
-            $calls++;
-            if (1 === $calls) {
+            if (1 === ++$calls) {
                 return ['body' => json_encode($jwks), 'response' => ['code' => 200]];
             }
             return new WP_Error('http_error', 'Connection failed');
         });
-        Functions\when('is_wp_error')->alias(fn($thing) => $thing instanceof WP_Error);
-        Functions\when('set_transient')->justReturn(true);
-        Functions\when('wp_json_encode')->alias(fn($data) => json_encode($data));
 
-        // Build a genuine RS256 JWT signed with key A while the JWKS publishes key B.
-        // The header carries the kid so JWT::decode can select the verification key.
-        $header = $b64url(json_encode(['alg' => 'RS256', 'typ' => 'JWT', 'kid' => 'test-key']));
-        $payload = $b64url(json_encode(['sub' => 'test']));
-        $signingInput = "$header.$payload";
-        openssl_sign($signingInput, $signatureBytes, $privateKeyA, OPENSSL_ALGO_SHA256);
-        $jwt = "$signingInput." . $b64url($signatureBytes);
+        // A cold fetch is already definitive, even if another slot would be available.
+        $cold = $this->client->validate_id_token($jwt);
+        $this->assertSame(1, $calls);
+        $this->assertInstanceOf(WP_Error::class, $cold);
+        $this->assertSame('oidc_error', $cold->get_error_code());
+        $this->assertSame('ID token signature verification failed.', $cold->get_error_message());
 
-        $reflection = new \ReflectionMethod(OIDC_Client::class, 'decode_and_verify_jwt');
-        $reflection->setAccessible(true);
-
-        $result = $reflection->invoke($this->client, $jwt);
-
+        $this->warmJwksCache($jwks);
+        $result = $this->client->validate_id_token($jwt);
+        $this->assertSame(2, $calls);
         $this->assertInstanceOf(WP_Error::class, $result);
         $this->assertSame('jwks_fetch', $result->get_error_code());
     }
@@ -2408,8 +2383,10 @@ class OIDCClientTest extends OIDCTestCase
         $second = $this->client->validate_logout_token($token);
 
         $this->assertInstanceOf(WP_Error::class, $first);
+        $this->assertSame('oidc_error', $first->get_error_code());
         $this->assertStringContainsString('key ID', $first->get_error_message());
         $this->assertInstanceOf(WP_Error::class, $second);
+        $this->assertSame('jwks_fetch', $second->get_error_code());
         $this->assertSame(1, $requests);
     }
 
@@ -2468,6 +2445,7 @@ class OIDCClientTest extends OIDCTestCase
         $result = $this->client->validate_id_token($token);
 
         $this->assertInstanceOf(WP_Error::class, $result);
+        $this->assertSame('oidc_error', $result->get_error_code());
         $this->assertStringContainsString('key ID', $result->get_error_message());
         $this->assertSame(1, $requests);
     }
@@ -2535,7 +2513,9 @@ class OIDCClientTest extends OIDCTestCase
 
         $token = $this->signRs256Token($this->realJwtLoginClaims(), $unknown['private_key'], 'unknown-key');
         $this->assertIsArray($this->client->validate_id_token($token));
-        $this->assertInstanceOf(WP_Error::class, $this->client->validate_id_token($token));
+        $denied = $this->client->validate_id_token($token);
+        $this->assertInstanceOf(WP_Error::class, $denied);
+        $this->assertSame('jwks_fetch', $denied->get_error_code());
         $this->assertSame(1, $requests);
         $this->assertSame(2, $insertCount);
         $GLOBALS['wpdb'] = null;
@@ -2692,21 +2672,7 @@ class OIDCClientTest extends OIDCTestCase
         $junk = $this->makeRsaSigningKey('junk-key');
         $uri = 'https://idp.example.com/.well-known/jwks.json';
         $jwks = ['keys' => [$cached['jwk']]];
-        $hmac = new \ReflectionMethod(OIDC_Client::class, 'generate_jwks_hmac');
-        $transients = [
-            'oidc_jwks_' . md5($uri) => ['jwks' => $jwks, 'hmac' => $hmac->invoke($this->client, $jwks)],
-        ];
-        Functions\when('get_transient')->alias(function ($key) use (&$transients) {
-            return $transients[$key] ?? false;
-        });
-        Functions\when('set_transient')->alias(function ($key, $value, $ttl) use (&$transients) {
-            $transients[$key] = $value;
-            return true;
-        });
-        Functions\when('delete_transient')->alias(function ($key) use (&$transients) {
-            unset($transients[$key]);
-            return true;
-        });
+        $this->warmJwksCache($jwks);
 
         $storedOptions = [];
         global $wpdb;
@@ -2776,15 +2742,29 @@ class OIDCClientTest extends OIDCTestCase
         $this->assertIsArray((new OIDC_Client())->validate_logout_token($validLogout));
         $this->assertSame(1, $requests, 'Known cached keys must not refresh during the cooldown');
 
-        // Reopen the slot before the failure transient expires, as after a slow response.
+        // Once the provider recovers, only the token checked against fresh keys is confirmed invalid.
         unset($storedOptions['oidc_jwks_refresh_cooldown']);
         $response = ['body' => json_encode($jwks), 'response' => ['code' => 200]];
-        foreach ([$sameKid, $unknown, $sameKid] as $token) {
+        $invalid = (new OIDC_Client())->validate_logout_token($sameKid);
+        $this->assertInstanceOf(WP_Error::class, $invalid);
+        $this->assertSame('oidc_error', $invalid->get_error_code());
+        $this->assertSame('ID token signature verification failed.', $invalid->get_error_message());
+        $expires = $storedOptions['oidc_jwks_refresh_cooldown'];
+        $inserts = $wpdb->inserts;
+        foreach ([$unknown, $sameKid, $unknown, $sameKid] as $token) {
             $result = (new OIDC_Client())->validate_logout_token($token);
             $this->assertInstanceOf(WP_Error::class, $result);
-            $this->assertSame('oidc_error', $result->get_error_code());
+            $this->assertSame('jwks_fetch', $result->get_error_code());
         }
         $this->assertSame(2, $requests, 'Recovery should require just one successful refresh');
+        $this->assertSame($inserts, $wpdb->inserts, 'Denied retries must not reclaim the cooldown');
+        $this->assertSame($expires, $storedOptions['oidc_jwks_refresh_cooldown']);
+
+        // A rotation during that cooldown can be verified once the slot reopens.
+        unset($storedOptions['oidc_jwks_refresh_cooldown']);
+        $response = ['body' => json_encode(['keys' => [$junk['jwk']]]), 'response' => ['code' => 200]];
+        $this->assertIsArray($this->client->validate_id_token($junkToken));
+        $this->assertSame(3, $requests);
         $GLOBALS['wpdb'] = null;
     }
 

@@ -244,40 +244,55 @@ class OIDC_Rate_Limiter {
 	}
 
 	/**
+	 * Warn once per hour about invalid proxy configuration, never its value.
+	 *
+	 * @param string $setting Name of the invalid setting.
+	 */
+	private static function warn_invalid_proxy_setting( string $setting ): void {
+		if ( false === get_transient( 'oidc_proxy_config_warning' ) ) {
+			error_log( '[Secure OIDC Login] Invalid ' . $setting . ' configuration; ignoring proxy headers for rate limiting and falling back to REMOTE_ADDR.' );
+			set_transient( 'oidc_proxy_config_warning', 1, HOUR_IN_SECONDS );
+		}
+	}
+
+	/**
 	 * Resolve only the header the trusted proxy is configured to set.
 	 *
 	 * @return string|null Valid client IP, or null to use the direct peer.
 	 */
 	private function get_proxy_ip(): ?string {
-		$name = self::proxy_setting( 'SECURE_OIDC_PROXY_HEADER', 'X-Forwarded-For' );
-		if ( ! is_string( $name ) ) {
-			return null;
-		}
-
-		$header = match ( strtolower( trim( $name ) ) ) {
+		$name   = self::proxy_setting( 'SECURE_OIDC_PROXY_HEADER', 'X-Forwarded-For' );
+		$header = match ( is_string( $name ) ? strtolower( trim( $name ) ) : '' ) {
 			'x-forwarded-for' => 'HTTP_X_FORWARDED_FOR',
 			'x-real-ip'       => 'HTTP_X_REAL_IP',
 			'client-ip'       => 'HTTP_CLIENT_IP',
 			default           => null,
 		};
-		if ( null === $header || ! isset( $_SERVER[ $header ] ) || ! is_string( $_SERVER[ $header ] ) ) {
+		if ( null === $header ) {
+			self::warn_invalid_proxy_setting( 'SECURE_OIDC_PROXY_HEADER' );
+			return null;
+		}
+
+		// Validate configuration independently of any client-supplied header.
+		$count = null;
+		if ( 'HTTP_X_FORWARDED_FOR' === $header ) {
+			$raw   = self::proxy_setting( 'SECURE_OIDC_TRUSTED_PROXY_COUNT', 1 );
+			$count = is_int( $raw ) || is_string( $raw ) ? filter_var( $raw, FILTER_VALIDATE_INT ) : false;
+			if ( false === $count || $count < 1 ) {
+				self::warn_invalid_proxy_setting( 'SECURE_OIDC_TRUSTED_PROXY_COUNT' );
+				return null;
+			}
+		}
+
+		if ( ! isset( $_SERVER[ $header ] ) || ! is_string( $_SERVER[ $header ] ) ) {
 			return null;
 		}
 
 		// Validate exact IP literals below; text sanitization could remove delimiters or repair invalid input.
 		$value = wp_unslash( $_SERVER[ $header ] ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
-		if ( 'HTTP_X_FORWARDED_FOR' !== $header ) {
+		if ( null === $count ) {
 			$ip = filter_var( trim( $value, " \t" ), FILTER_VALIDATE_IP );
 			return false === $ip ? null : $ip;
-		}
-
-		$count = self::proxy_setting( 'SECURE_OIDC_TRUSTED_PROXY_COUNT', 1 );
-		if ( ! is_int( $count ) && ! is_string( $count ) ) {
-			return null;
-		}
-		$count = filter_var( $count, FILTER_VALIDATE_INT );
-		if ( false === $count || $count < 1 ) {
-			return null;
 		}
 
 		// Each trusted hop appends its peer. Never walk into the client-supplied prefix.

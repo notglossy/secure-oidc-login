@@ -857,10 +857,13 @@ class OIDC_Client {
 			return new WP_Error( 'oidc_error', __( 'JWT algorithm not supported by the identity provider.', 'secure-oidc-login' ) );
 		}
 
-		$jwks = $this->get_jwks();
+		$cache_hit = false;
+		$jwks      = $this->get_jwks( false, $cache_hit );
 		if ( is_wp_error( $jwks ) ) {
 			return $jwks;
 		}
+		// A cold fetch already checked the provider's current keys for this token.
+		$retry = $retry && $cache_hit;
 
 		while ( true ) {
 			// Select only the key identified by the token. Unknown IDs get one
@@ -942,30 +945,19 @@ class OIDC_Client {
 	 */
 	private function refresh_jwks_for_token( bool $retry, string $token_message ): array|WP_Error {
 		if ( $retry ) {
-			if ( $this->acquire_jwks_refresh_slot() ) {
-				return $this->get_jwks( true, true );
-			}
-
-			// A denied retry cannot resolve a rotation while this IdP is unavailable.
-			$failure_key = 'oidc_jwks_' . md5( $this->get_setting( 'jwks_uri' ) ) . '_failed';
-			if ( '1' === get_transient( $failure_key ) ) {
-				return $this->jwks_fetch_error();
-			}
+			// Cached keys cannot rule out rotation when the shared slot is busy.
+			return $this->get_jwks( true );
 		}
 
 		return new WP_Error( 'oidc_error', $token_message );
 	}
 
 	/**
-	 * Record only actual fetch failures; denied retries must not extend the outage.
+	 * A failed or suppressed fetch leaves the token unverified.
 	 *
-	 * @param string|null $failure_key URI-specific transient key when HTTP was attempted.
 	 * @return WP_Error Infrastructure error, not a token validation failure.
 	 */
-	private function jwks_fetch_error( ?string $failure_key = null ): WP_Error {
-		if ( null !== $failure_key ) {
-			set_transient( $failure_key, '1', self::JWKS_REFRESH_COOLDOWN );
-		}
+	private function jwks_fetch_error(): WP_Error {
 		return new WP_Error( 'jwks_fetch', __( 'Authentication configuration error. Please contact the site administrator.', 'secure-oidc-login' ) );
 	}
 
@@ -1042,12 +1034,13 @@ class OIDC_Client {
 	 * stored in the database. An attacker with database access cannot forge a valid
 	 * HMAC without also compromising the wp-config.php file.
 	 *
-	 * @param bool $force_refresh       Force fetching fresh JWKS, bypassing cache.
-	 * @param bool $refresh_slot_claimed Whether the caller already claimed the refresh cooldown.
+	 * @param bool $force_refresh Force fetching fresh JWKS, bypassing cache.
+	 * @param bool $cache_hit     Set to true only when returning cached keys.
 	 * @return array<string, mixed>|WP_Error JWKS array or error.
 	 */
-	private function get_jwks( bool $force_refresh = false, bool $refresh_slot_claimed = false ): array|WP_Error {
-		$jwks_uri = $this->get_setting( 'jwks_uri' );
+	private function get_jwks( bool $force_refresh = false, bool &$cache_hit = false ): array|WP_Error {
+		$cache_hit = false;
+		$jwks_uri  = $this->get_setting( 'jwks_uri' );
 
 		if ( empty( $jwks_uri ) ) {
 			return new WP_Error( 'oidc_error', __( 'JWKS URI not configured. Please run discovery or configure manually.', 'secure-oidc-login' ) );
@@ -1061,6 +1054,7 @@ class OIDC_Client {
 			if ( $cached_data !== false && is_array( $cached_data ) ) {
 				// SECURITY: Verify HMAC signature to ensure cache hasn't been tampered with
 				if ( $this->verify_jwks_integrity( $cached_data ) ) {
+					$cache_hit = true;
 					return $cached_data['jwks'];
 				}
 				// SECURITY: Cache integrity check failed - could be salt rotation or tampering
@@ -1075,10 +1069,8 @@ class OIDC_Client {
 			}
 		}
 
-		// A cold-cache fetch is also a refresh: claim the shared cooldown before
-		// touching the network so an unknown kid cannot trigger an immediate second
-		// fetch, and repeated cold requests share the same one-fetch bound.
-		if ( ! $refresh_slot_claimed && ! $this->acquire_jwks_refresh_slot() ) {
+		// Cold and forced fetches share one slot, claimed before touching the network.
+		if ( ! $this->acquire_jwks_refresh_slot() ) {
 			return $this->jwks_fetch_error();
 		}
 
@@ -1093,14 +1085,14 @@ class OIDC_Client {
 
 		if ( is_wp_error( $response ) ) {
 			error_log( sprintf( 'OIDC Error [jwks_fetch]: Failed to fetch JWKS: %s', $response->get_error_message() ) );
-			return $this->jwks_fetch_error( $cache_key . '_failed' );
+			return $this->jwks_fetch_error();
 		}
 
 		$status_code = (int) wp_remote_retrieve_response_code( $response );
 
 		if ( 200 !== $status_code ) {
 			error_log( sprintf( 'OIDC Error [jwks_fetch]: Failed to fetch JWKS. HTTP status: %d', $status_code ) );
-			return $this->jwks_fetch_error( $cache_key . '_failed' );
+			return $this->jwks_fetch_error();
 		}
 
 		$body = wp_remote_retrieve_body( $response );
@@ -1109,7 +1101,7 @@ class OIDC_Client {
 		// Ensure the JWKS response is valid and contains a "keys" array per RFC 7517 Section 5.
 		if ( ! $jwks || ! isset( $jwks['keys'] ) || ! is_array( $jwks['keys'] ) ) {
 			error_log( 'OIDC Error [jwks_fetch]: Invalid JWKS response.' );
-			return $this->jwks_fetch_error( $cache_key . '_failed' );
+			return $this->jwks_fetch_error();
 		}
 
 		// Cache the JWKS with integrity protection
@@ -1123,7 +1115,6 @@ class OIDC_Client {
 			error_log( '[Secure OIDC Login] Failed to cache JWKS - this may indicate database issues or object cache problems. Authentication will continue but performance may be impacted.' );
 		}
 
-		delete_transient( $cache_key . '_failed' );
 		return $jwks;
 	}
 

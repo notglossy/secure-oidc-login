@@ -810,6 +810,9 @@ class Secure_OIDC_Login {
 
 		// Only browser-bound callbacks may spend the shared IP's attempt budget.
 		if ( $this->rate_limiter->is_rate_limited( 'callback' ) ) {
+			delete_transient( 'oidc_nonce_' . $state );
+			delete_transient( 'oidc_code_verifier_' . $state );
+
 			$expiry = $this->rate_limiter->get_lockout_expiry( 'callback' );
 			if ( false !== $expiry ) {
 				$this->redirect_rate_limited( $expiry - time() );

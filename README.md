@@ -442,7 +442,7 @@ SECURE_OIDC_TRUSTED_PROXY_COUNT=2
 - **`X-Forwarded-For` (default):** Count from the right. `SECURE_OIDC_TRUSTED_PROXY_COUNT=1` (default) selects the rightmost address. For `client, proxy1` behind two appending proxies, `2` selects `client`. Count only trusted entries; counting too far left can select an address supplied by the visitor.
 - **`X-Real-IP` or `Client-IP`:** Set `SECURE_OIDC_PROXY_HEADER` to the exact header your proxy writes. The proxy **must overwrite** any incoming value with the verified client IP on every request. The proxy count does not apply to these single-address headers.
 
-After changing the settings, check that clients with different IP addresses no longer share a limit.
+If the selected header name or applicable proxy count is invalid, the plugin logs a warning and falls back to the direct connection address. Visitors behind the same proxy may then share one limit. After changing the settings, check that clients with different IP addresses no longer share a limit.
 
 ## Provider-Specific Configuration
 
