@@ -273,6 +273,27 @@ class Secure_OIDC_Login {
 	}
 
 	/**
+	 * Get a boolean plugin setting, checking environment variables first.
+	 *
+	 * Recognized environment values take precedence over the stored setting.
+	 * Unset, empty, or invalid environment values fall back to the stored value,
+	 * then to the supplied default when the setting is absent.
+	 *
+	 * @param string              $option_key The settings array key to retrieve.
+	 * @param array<string,mixed> $options    The full options array from get_option().
+	 * @param bool                $default_value Default when neither source provides a value.
+	 * @return bool The resolved setting value.
+	 */
+	public static function get_bool_setting( string $option_key, array $options = array(), bool $default_value = false ): bool {
+		$env_value = OIDC_Env::get_bool( 'SECURE_OIDC_' . strtoupper( $option_key ) );
+		if ( null !== $env_value ) {
+			return $env_value;
+		}
+
+		return (bool) ( $options[ $option_key ] ?? $default_value );
+	}
+
+	/**
 	 * Initialize the plugin components and register WordPress hooks.
 	 */
 	private function __construct() {
@@ -352,17 +373,14 @@ class Secure_OIDC_Login {
 		}
 
 		// Setup login button
-		$button_text = __( 'Login with SSO', 'secure-oidc-login' );
-		if ( ! empty( $options['login_button_text'] ) ) {
-			$button_text = $options['login_button_text'];
+		$button_text = self::get_setting( 'login_button_text', $options );
+		if ( empty( $button_text ) ) {
+			$button_text = __( 'Login with SSO', 'secure-oidc-login' );
 		}
 		$login_url = add_query_arg( 'oidc_login', '1', wp_login_url() );
 
 		// Check if native login is disabled (keep if-then for clarity)
-		$disable_native = false;
-		if ( ! empty( $options['disable_native_login'] ) && ! $this->is_emergency_bypass_active() ) {
-			$disable_native = true;
-		}
+		$disable_native = self::get_bool_setting( 'disable_native_login', $options ) && ! $this->is_emergency_bypass_active();
 
 		if ( $disable_native ) {
 			// OIDC-only mode: Display button prominently (replaces form fields)
@@ -438,7 +456,7 @@ class Secure_OIDC_Login {
 	public function hide_native_login_form(): void {
 		$options = get_option( 'secure_oidc_login_settings' );
 
-		if ( empty( $options['disable_native_login'] ) ) {
+		if ( ! self::get_bool_setting( 'disable_native_login', $options ) ) {
 			return;
 		}
 
@@ -511,7 +529,7 @@ class Secure_OIDC_Login {
 
 		$options = get_option( 'secure_oidc_login_settings' );
 
-		if ( empty( $options['disable_native_login'] ) ) {
+		if ( ! self::get_bool_setting( 'disable_native_login', $options ) ) {
 			return $user;
 		}
 
@@ -646,10 +664,9 @@ class Secure_OIDC_Login {
 		$code_challenge = $this->generate_code_challenge( $code_verifier );
 
 		$redirect_uri = self::get_callback_url();
-		$scope        = 'openid email profile';
-
-		if ( ! empty( $options['scope'] ) ) {
-			$scope = $options['scope'];
+		$scope        = self::get_setting( 'scope', $options );
+		if ( empty( $scope ) ) {
+			$scope = 'openid email profile';
 		}
 
 		$acr_values = self::get_setting( 'acr_values', $options );
@@ -933,7 +950,7 @@ class Secure_OIDC_Login {
 		// 1. Single logout is enabled (existing behavior), OR
 		// 2. Auto token refresh is enabled (new M3 feature)
 		if ( ! empty( $tokens['refresh_token'] ) &&
-			( ! empty( $options['enable_single_logout'] ) || ! empty( $options['enable_auto_token_refresh'] ) ) ) {
+			( self::get_bool_setting( 'enable_single_logout', $options ) || self::get_bool_setting( 'enable_auto_token_refresh', $options ) ) ) {
 			$tokens_to_store['refresh_token'] = $tokens['refresh_token'];
 		}
 
@@ -957,7 +974,7 @@ class Secure_OIDC_Login {
 		// Establish WordPress session. "Remember" controls the auth cookie lifetime:
 		// enabled (default) gives WordPress's 14-day persistent cookie, disabled gives
 		// a session cookie that aligns the WP session more closely with the IdP session.
-		$remember = ! isset( $options['remember_user'] ) || ! empty( $options['remember_user'] );
+		$remember = self::get_bool_setting( 'remember_user', $options, true );
 
 		/**
 		 * Filter whether the OIDC login should set a persistent ("remember me") auth cookie.
@@ -1020,7 +1037,7 @@ class Secure_OIDC_Login {
 
 		// Get ID token before clearing (needed for single logout)
 		$id_token = '';
-		if ( ! empty( $end_session_endpoint ) && ! empty( $options['enable_single_logout'] ) ) {
+		if ( ! empty( $end_session_endpoint ) && self::get_bool_setting( 'enable_single_logout', $options ) ) {
 			$maybe_id_token = $this->token_manager->get_id_token( $user_id );
 			if ( ! is_wp_error( $maybe_id_token ) ) {
 				$id_token = $maybe_id_token;
@@ -1074,7 +1091,7 @@ class Secure_OIDC_Login {
 		$options = get_option( 'secure_oidc_login_settings' );
 
 		// Check if auto-refresh is enabled
-		if ( empty( $options['enable_auto_token_refresh'] ) ) {
+		if ( ! self::get_bool_setting( 'enable_auto_token_refresh', $options ) ) {
 			return;
 		}
 

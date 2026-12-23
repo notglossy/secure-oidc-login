@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 - Direct discovery requests, manually entered authorization, token, userinfo and end session endpoints, the JWKS URI and the issuer now require HTTPS. If a provider URL or client credential fails validation, the plugin keeps the previous provider URLs, credentials and discovery metadata together and saves unrelated valid settings.
+- Environment overrides now take effect at runtime for every displayed setting except Default Role and Refresh Buffer, including Disable Native Login and Require Verified Email. Overridden non-credential database settings remain preserved on save; environment-controlled client credentials are cleared from storage.
 
 ### Upgrade notes
 - Before changing the issuer, even from HTTP to HTTPS, verify another way to sign in as an administrator. Follow [Changing Identity Provider](README.md#changing-identity-provider) to reset identity links **before** saving the new issuer or activating a changed `SECURE_OIDC_ISSUER`. The override takes effect immediately, without a settings save.

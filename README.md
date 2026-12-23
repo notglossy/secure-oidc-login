@@ -241,43 +241,70 @@ For enhanced security in production environments, you can override sensitive set
 
 #### Supported Environment Variables
 
-**Authentication Credentials:**
-- `SECURE_OIDC_CLIENT_ID` - Overrides the Client ID setting
-- `SECURE_OIDC_CLIENT_SECRET` - Overrides the Client Secret setting
+Every displayed setting can be overridden at runtime except **Default Role** and **Refresh Buffer**. In particular, `SECURE_OIDC_DEFAULT_ROLE` and `SECURE_OIDC_TOKEN_REFRESH_BUFFER` are not supported.
 
-**Discovery:**
-- `SECURE_OIDC_DISCOVERY_URL` - Pre-populates the Discovery URL field
-- `SECURE_OIDC_ALLOW_INSECURE_DISCOVERY` - Permit HTTP for discovery (including direct requests), manually entered endpoints, JWKS URI and issuer for isolated testing only (default: false)
+**Identity Provider and Authentication:**
 
-**OIDC Endpoints:**
-- `SECURE_OIDC_AUTHORIZATION_ENDPOINT` - Overrides the Authorization Endpoint
-- `SECURE_OIDC_TOKEN_ENDPOINT` - Overrides the Token Endpoint
-- `SECURE_OIDC_USERINFO_ENDPOINT` - Overrides the Userinfo Endpoint
-- `SECURE_OIDC_END_SESSION_ENDPOINT` - Overrides the End Session (logout) Endpoint
-- `SECURE_OIDC_JWKS_URI` - Overrides the JWKS URI for token verification
+| Variable | Overridden setting |
+|----------|--------------------|
+| `SECURE_OIDC_DISCOVERY_URL` | Discovery URL (pre-populates the editable discovery field) |
+| `SECURE_OIDC_CLIENT_ID` | Client ID |
+| `SECURE_OIDC_CLIENT_SECRET` | Client Secret |
+| `SECURE_OIDC_TOKEN_ENDPOINT_AUTH_METHOD` | Token Endpoint Auth Method (`client_secret_basic` or `client_secret_post`) |
+| `SECURE_OIDC_AUTHORIZATION_ENDPOINT` | Authorization Endpoint |
+| `SECURE_OIDC_TOKEN_ENDPOINT` | Token Endpoint |
+| `SECURE_OIDC_USERINFO_ENDPOINT` | Userinfo Endpoint |
+| `SECURE_OIDC_END_SESSION_ENDPOINT` | End Session Endpoint |
+| `SECURE_OIDC_JWKS_URI` | JWKS URI |
+| `SECURE_OIDC_ISSUER` | Overrides the expected issuer immediately, without a settings save. Follow [Changing Identity Provider](#changing-identity-provider) before activating a different issuer. |
+| `SECURE_OIDC_SCOPE` | Scope |
+| `SECURE_OIDC_ACR_VALUES` | ACR Values |
+| `SECURE_OIDC_ENFORCE_ACR` | Enforce ACR |
+| `SECURE_OIDC_MAX_AGE` | Max Authentication Age |
+| `SECURE_OIDC_PROMPT` | Prompt |
 
-**Client Authentication:**
-- `SECURE_OIDC_TOKEN_ENDPOINT_AUTH_METHOD` - Overrides the token endpoint auth method (`client_secret_basic` or `client_secret_post`)
+**Login and Token Management:**
 
-**Token Validation:**
-- `SECURE_OIDC_ISSUER` - Overrides the expected issuer immediately, without a settings save. Follow [Changing Identity Provider](#changing-identity-provider) before activating a different issuer.
+| Variable | Overridden setting |
+|----------|--------------------|
+| `SECURE_OIDC_LOGIN_BUTTON_TEXT` | Login Button Text |
+| `SECURE_OIDC_ENABLE_SINGLE_LOGOUT` | Enable Single Logout |
+| `SECURE_OIDC_ENABLE_BACKCHANNEL_LOGOUT` | Enable Back-Channel Logout |
+| `SECURE_OIDC_DISABLE_NATIVE_LOGIN` | Disable Native Login |
+| `SECURE_OIDC_REMEMBER_USER` | Remember Users |
+| `SECURE_OIDC_ENABLE_AUTO_TOKEN_REFRESH` | Enable Auto Token Refresh |
+| `SECURE_OIDC_ENFORCE_REFRESH_TOKEN_ROTATION` | Enforce Token Rotation |
 
-**Access Control:**
-- `SECURE_OIDC_ALLOWED_EMAIL_DOMAINS` - Overrides the Allowed Email Domains setting (comma-separated list)
+**User Provisioning and Access Control:**
 
-**Rate Limiting:**
-- `SECURE_OIDC_RATE_LIMIT_ATTEMPTS` - Maximum attempts before lockout (1-100, default: 10)
-- `SECURE_OIDC_RATE_LIMIT_WINDOW` - Time window in seconds (60-3600, default: 300)
-- `SECURE_OIDC_RATE_LIMIT_LOCKOUT` - Lockout duration in seconds (60-86400, default: 900)
+| Variable | Overridden setting |
+|----------|--------------------|
+| `SECURE_OIDC_CREATE_USERS` | Create Users |
+| `SECURE_OIDC_REQUIRE_VERIFIED_EMAIL` | Require Verified Email |
+| `SECURE_OIDC_USERNAME_CLAIM` | Username Claim |
+| `SECURE_OIDC_EMAIL_CLAIM` | Email Claim |
+| `SECURE_OIDC_FIRST_NAME_CLAIM` | First Name Claim |
+| `SECURE_OIDC_LAST_NAME_CLAIM` | Last Name Claim |
+| `SECURE_OIDC_ALLOWED_EMAIL_DOMAINS` | Allowed Email Domains (comma-separated list) |
 
-**JWT Validation:**
-- `SECURE_OIDC_JWT_LEEWAY` - Clock skew tolerance in seconds (1-600, default: 15)
+**Operational and Security Controls:**
 
-**HTTP Timeouts:**
-- `SECURE_OIDC_HTTP_TIMEOUT` - Timeout in seconds for IdP HTTP requests (token exchange, JWKS, userinfo, discovery/refresh) (5-30, default: 10)
+| Variable | Purpose |
+|----------|---------|
+| `SECURE_OIDC_RATE_LIMIT_ATTEMPTS` | Maximum attempts per window (1–100, default: 10) |
+| `SECURE_OIDC_RATE_LIMIT_WINDOW` | Rate-limit window in seconds (60–3600, default: 300) |
+| `SECURE_OIDC_RATE_LIMIT_LOCKOUT` | Lockout in seconds (60–86400, default: 900) |
+| `SECURE_OIDC_JWT_LEEWAY` | JWT clock-skew tolerance in seconds (1–600, default: 15) |
+| `SECURE_OIDC_HTTP_TIMEOUT` | Timeout for IdP HTTP requests in seconds (5–30, default: 10) |
+| `SECURE_OIDC_STATE_TTL` | State/nonce expiration in seconds (60–600, default: 300) |
+| `SECURE_OIDC_TRUST_PROXY_HEADERS` | Use a trusted proxy's client IP header for rate limiting (default: false) |
+| `SECURE_OIDC_ALLOW_UNSAFE` | Permit storing client credentials in the database (disabled by default) |
+| `SECURE_OIDC_ALLOW_INSECURE_DISCOVERY` | Permit HTTP for discovery (including direct requests), manually entered endpoints, JWKS URI and issuer for isolated testing only (default: false) |
+| `SECURE_OIDC_ENABLE_EMERGENCY_BYPASS` | Enable the `?native=1` emergency native-login bypass (disabled by default) |
 
-**Authentication Flow:**
-- `SECURE_OIDC_STATE_TTL` - State/nonce parameter expiration in seconds (60-600, default: 300)
+Boolean environment overrides accept `true`/`false`, `1`/`0`, `yes`/`no`, and `on`/`off` (case-insensitive). An unrecognized boolean value is ignored and the stored setting remains effective.
+
+> **Security Warning:** Setting `SECURE_OIDC_REQUIRE_VERIFIED_EMAIL=false` disables a protection against account takeover through unverified email addresses. Use it only with a trusted IdP that cannot provide email verification claims; the settings page displays the same warning as when the stored setting is disabled. Setting `SECURE_OIDC_DISABLE_NATIVE_LOGIN=true` also takes effect at runtime, so verify OIDC and an emergency access path before enabling it.
 
 #### Setting Environment Variables
 
@@ -328,8 +355,11 @@ stringData:
 
 When environment variables are set:
 
-- **Client ID and Client Secret fields**: Become disabled (read-only) with a notice indicating the environment variable is in use. The database value is preserved but ignored.
-- **Discovery URL field**: Pre-populated with the environment variable value but remains editable, allowing you to modify it before clicking "Discover" if needed.
+- **Overrides are effective at runtime**, not merely displayed in the admin interface. Every supported displayed setting uses its environment value, including **Disable Native Login** and **Require Verified Email**.
+- **Overridden fields are identified** with the controlling environment variable. Boolean checkboxes reflect recognized environment values; an invalid boolean does not disable the stored setting.
+- **Stored settings are preserved**: Saving the form does not replace an overridden non-credential database value, which becomes effective again if its environment variable is removed. **Default Role** and **Refresh Buffer** remain database-only settings.
+- **Client credentials are the exception**: Client ID and Client Secret fields are disabled when overridden, and saving the form clears their stored database values rather than retaining credentials alongside the environment configuration.
+- **Discovery URL is pre-populated** from its environment variable but remains editable, allowing you to modify it before clicking **Discover**.
 
 #### Advantages of Using Environment Variables
 
@@ -338,7 +368,6 @@ When environment variables are set:
 - **Infrastructure as Code**: Works seamlessly with secrets management systems (AWS Secrets Manager, HashiCorp Vault, etc.)
 - **12-Factor Compliance**: Follows best practices for modern web applications
 - **Easy Rotation**: Update credentials without modifying database or code
-- **Backward Compatible**: Existing installations continue to work unchanged; removing environment variables automatically falls back to database values
 
 ### Rate Limiting
 

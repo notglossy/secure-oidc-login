@@ -106,12 +106,7 @@ class OIDC_User_Handler {
 
 		if ( ! empty( $email ) ) {
 			// SECURITY: Check if email verification is required before linking accounts
-			$require_verified_email = $this->get_setting( 'require_verified_email' );
-
-			// Default to true if not set (secure by default)
-			if ( ! isset( $this->options['require_verified_email'] ) ) {
-				$require_verified_email = true;
-			}
+			$require_verified_email = Secure_OIDC_Login::get_bool_setting( 'require_verified_email', $this->options, true );
 
 			if ( $require_verified_email ) {
 				// SECURITY: Verify email_verified claim to prevent account takeover attacks.
@@ -209,7 +204,7 @@ class OIDC_User_Handler {
 		}
 
 		// No existing user found - check if we should create one
-		if ( empty( $this->options['create_users'] ) ) {
+		if ( ! Secure_OIDC_Login::get_bool_setting( 'create_users', $this->options ) ) {
 			return new WP_Error( 'oidc_error', __( 'User does not exist and automatic user creation is disabled.', 'secure-oidc-login' ) );
 		}
 
@@ -513,7 +508,10 @@ class OIDC_User_Handler {
 	 * @return string The claim value or empty string.
 	 */
 	private function get_claim_value( array $claims, string $option_key, string $default_claim ): string {
-		$claim_name = ! empty( $this->options[ $option_key ] ) ? $this->options[ $option_key ] : $default_claim;
+		$claim_name = $this->get_setting( $option_key );
+		if ( '' === $claim_name ) {
+			$claim_name = $default_claim;
+		}
 		return isset( $claims[ $claim_name ] ) ? $claims[ $claim_name ] : '';
 	}
 

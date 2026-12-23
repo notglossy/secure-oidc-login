@@ -67,6 +67,93 @@ class OIDCTokenRefreshTest extends OIDCTestCase
         $this->refresh = new OIDC_Token_Refresh($this->client, $this->token_manager);
     }
 
+    protected function tearDown(): void
+    {
+        putenv('SECURE_OIDC_ENABLE_AUTO_TOKEN_REFRESH');
+        putenv('SECURE_OIDC_ENFORCE_REFRESH_TOKEN_ROTATION');
+
+        parent::tearDown();
+    }
+
+    /**
+     * @dataProvider booleanEnvironmentOverrideProvider
+     */
+    public function testBooleanEnvironmentOverrides(
+        string $optionKey,
+        string $method,
+        ?string $environment,
+        array $options,
+        bool $expected
+    ): void {
+        $environmentKey = 'SECURE_OIDC_' . strtoupper($optionKey);
+        if (null === $environment) {
+            putenv($environmentKey);
+        } else {
+            putenv($environmentKey . '=' . $environment);
+        }
+
+        Functions\when('get_option')->justReturn($options);
+
+        $this->assertSame($expected, $this->refresh->{$method}());
+    }
+
+    /**
+     * @return array<string, array{0: string, 1: string, 2: ?string, 3: array<string, mixed>, 4: bool}>
+     */
+    public static function booleanEnvironmentOverrideProvider(): array
+    {
+        $cases = [];
+        foreach ([
+            'enable_auto_token_refresh' => 'is_auto_refresh_enabled',
+            'enforce_refresh_token_rotation' => 'is_rotation_enforced',
+        ] as $optionKey => $method) {
+            $cases[$optionKey . ': true environment overrides false option'] = [
+                $optionKey,
+                $method,
+                'true',
+                [$optionKey => false],
+                true,
+            ];
+            $cases[$optionKey . ': false environment overrides true option'] = [
+                $optionKey,
+                $method,
+                'false',
+                [$optionKey => true],
+                false,
+            ];
+            $cases[$optionKey . ': unset environment uses true option'] = [
+                $optionKey,
+                $method,
+                null,
+                [$optionKey => true],
+                true,
+            ];
+            $cases[$optionKey . ': unset environment defaults to false'] = [
+                $optionKey,
+                $method,
+                null,
+                [],
+                false,
+            ];
+            $cases[$optionKey . ': invalid environment uses true option'] = [
+                $optionKey,
+                $method,
+                'invalid',
+                [$optionKey => true],
+                true,
+            ];
+            $cases[$optionKey . ': invalid environment uses false option'] = [
+                $optionKey,
+                $method,
+                'invalid',
+                [$optionKey => false],
+                false,
+            ];
+        }
+
+        return $cases;
+    }
+
     /**
      * Test maybe_refresh skips when auto-refresh is disabled.
      */

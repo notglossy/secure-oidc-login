@@ -363,8 +363,7 @@ class OIDC_Token_Refresh {
 	 * @return bool True if auto-refresh is enabled.
 	 */
 	public function is_auto_refresh_enabled(): bool {
-		$options = $this->get_options();
-		return ! empty( $options['enable_auto_token_refresh'] );
+		return Secure_OIDC_Login::get_bool_setting( 'enable_auto_token_refresh', $this->get_options() );
 	}
 
 	/**
@@ -399,8 +398,7 @@ class OIDC_Token_Refresh {
 	 * @return bool True if rotation is enforced.
 	 */
 	public function is_rotation_enforced(): bool {
-		$options = $this->get_options();
-		return ! empty( $options['enforce_refresh_token_rotation'] );
+		return Secure_OIDC_Login::get_bool_setting( 'enforce_refresh_token_rotation', $this->get_options() );
 	}
 
 	/**

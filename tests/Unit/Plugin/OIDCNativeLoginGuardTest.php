@@ -9,8 +9,11 @@ declare(strict_types=1);
 
 namespace SecureOIDCLogin\Tests\Unit\Plugin;
 
+use Brain\Monkey\Functions;
 use OIDC_Native_Login_Guard;
+use ReflectionClass;
 use SecureOIDCLogin\Tests\OIDCTestCase;
+use Secure_OIDC_Login;
 use WP_Error;
 use WP_User;
 
@@ -21,6 +24,22 @@ use WP_User;
  */
 class OIDCNativeLoginGuardTest extends OIDCTestCase
 {
+    protected function setUp(): void
+    {
+        parent::setUp();
+        putenv('SECURE_OIDC_DISABLE_NATIVE_LOGIN');
+        putenv('SECURE_OIDC_ENABLE_EMERGENCY_BYPASS');
+        unset($_GET['native'], $_POST['native']);
+    }
+
+    protected function tearDown(): void
+    {
+        putenv('SECURE_OIDC_DISABLE_NATIVE_LOGIN');
+        putenv('SECURE_OIDC_ENABLE_EMERGENCY_BYPASS');
+        unset($_GET['native'], $_POST['native']);
+        parent::tearDown();
+    }
+
     /**
      * Test a user authenticated by an application password is let through.
      */
@@ -85,6 +104,70 @@ class OIDCNativeLoginGuardTest extends OIDCTestCase
         $this->assertBlocked($correct);
         $this->assertEquals($correct, $incorrect);
         $this->assertEquals($correct, $unknown);
+    }
+
+    /**
+     * Test configured OIDC-only mode denies a normal password login.
+     */
+    public function testConfiguredOIDCOnlyModeBlocksPasswordAuthentication(): void
+    {
+        $this->stubLoginOptions([
+            'disable_native_login'   => true,
+            'client_id'              => 'client-id',
+            'authorization_endpoint' => 'https://idp.example.com/authorize',
+        ]);
+        $plugin = $this->createPlugin();
+        $user = new WP_User(7, 'admin');
+
+        $this->assertBlocked($plugin->block_native_authentication($user, 'admin', 'password'));
+    }
+
+    /**
+     * Test the environment-controlled emergency bypass permits native login.
+     */
+    public function testEmergencyBypassAllowsPasswordAuthentication(): void
+    {
+        $this->stubLoginOptions([
+            'disable_native_login'   => true,
+            'client_id'              => 'client-id',
+            'authorization_endpoint' => 'https://idp.example.com/authorize',
+        ]);
+        putenv('SECURE_OIDC_ENABLE_EMERGENCY_BYPASS=true');
+        $_GET['native'] = '1';
+        $plugin = $this->createPlugin();
+        $user = new WP_User(7, 'admin');
+
+        $this->assertSame($user, $plugin->block_native_authentication($user, 'admin', 'password'));
+    }
+
+    /**
+     * Test native login remains available when OIDC is not configured.
+     */
+    public function testUnconfiguredOIDCAllowsPasswordAuthentication(): void
+    {
+        $this->stubLoginOptions(['disable_native_login' => true]);
+        $plugin = $this->createPlugin();
+        $user = new WP_User(7, 'admin');
+
+        $this->assertSame($user, $plugin->block_native_authentication($user, 'admin', 'password'));
+    }
+
+    /**
+     * @param array<string,mixed> $options Plugin options.
+     */
+    private function stubLoginOptions(array $options): void
+    {
+        Functions\when('get_option')->justReturn($options);
+    }
+
+    private function createPlugin(): Secure_OIDC_Login
+    {
+        $reflection = new ReflectionClass(Secure_OIDC_Login::class);
+        $plugin = $reflection->newInstanceWithoutConstructor();
+        $guard = $reflection->getProperty('native_login_guard');
+        $guard->setValue($plugin, new OIDC_Native_Login_Guard());
+
+        return $plugin;
     }
 
     /**

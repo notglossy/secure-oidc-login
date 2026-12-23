@@ -849,23 +849,25 @@ class OIDC_Admin {
 		$provider_notice   = __( 'Changes to provider URLs, client credentials, token authentication method and discovery metadata were not saved.', 'secure-oidc-login' );
 
 		foreach ( $text_fields as $field ) {
-			$value = sanitize_text_field( $input[ $field ] ?? '' );
-
-			// SECURITY: Block saving credentials unless unsafe mode is explicitly enabled
-			// or the field is being set via environment variable
+			$env_var       = 'SECURE_OIDC_' . strtoupper( $field );
 			$is_credential = in_array( $field, $credential_fields, true );
-			if ( $is_credential ) {
-				$env_var           = 'SECURE_OIDC_' . strtoupper( $field );
-				$is_env_overridden = false !== getenv( $env_var ) && '' !== getenv( $env_var );
 
-				// If env var is set, don't allow database storage (ignore input)
-				if ( $is_env_overridden ) {
+			// Disabled inputs are omitted from POST, so always retain the stored
+			// value when the environment controls a field. Credentials are the
+			// exception: their database copies are cleared while env-managed.
+			if ( 'default_role' !== $field && false !== getenv( $env_var ) && '' !== getenv( $env_var ) ) {
+				if ( $is_credential ) {
 					// Never restore a database credential during a provider rollback.
 					unset( $existing_settings[ $field ] );
-					$sanitized[ $field ] = '';
-					continue;
 				}
+				$sanitized[ $field ] = $existing_settings[ $field ] ?? '';
+				continue;
+			}
 
+			$value = sanitize_text_field( $input[ $field ] ?? '' );
+
+			// SECURITY: Block saving credentials unless unsafe mode is explicitly enabled.
+			if ( $is_credential ) {
 				// If unsafe mode is not enabled, preserve existing value and block new values
 				if ( ! $this->is_unsafe_mode_enabled() ) {
 					$sanitized[ $field ] = $existing_settings[ $field ] ?? '';
@@ -959,11 +961,27 @@ class OIDC_Admin {
 		}
 
 		foreach ( $checkbox_fields as $field ) {
+			$env_var   = 'SECURE_OIDC_' . strtoupper( $field );
+			$env_value = OIDC_Env::get_bool( $env_var );
+
+			if ( null !== $env_value ) {
+				$sanitized[ $field ] = ! empty( $existing_settings[ $field ] );
+				continue;
+			}
+
 			$sanitized[ $field ] = ! empty( $input[ $field ] );
 		}
 
 		// Number fields with min/max validation
 		foreach ( $number_fields as $field => $constraints ) {
+			if ( 'token_refresh_buffer' !== $field ) {
+				$env_var = 'SECURE_OIDC_' . strtoupper( $field );
+				if ( false !== getenv( $env_var ) && '' !== getenv( $env_var ) ) {
+					$sanitized[ $field ] = $existing_settings[ $field ] ?? $constraints['default'];
+					continue;
+				}
+			}
+
 			$value = isset( $input[ $field ] ) ? (int) $input[ $field ] : $constraints['default'];
 
 			// Clamp to valid range
@@ -992,6 +1010,12 @@ class OIDC_Admin {
 		);
 
 		foreach ( $enum_fields as $field => $constraints ) {
+			$env_var = 'SECURE_OIDC_' . strtoupper( $field );
+			if ( false !== getenv( $env_var ) && '' !== getenv( $env_var ) ) {
+				$sanitized[ $field ] = $existing_settings[ $field ] ?? $constraints['default'];
+				continue;
+			}
+
 			$value = sanitize_text_field( $input[ $field ] ?? $constraints['default'] );
 
 			if ( ! in_array( $value, $constraints['allowed'], true ) ) {
@@ -1300,8 +1324,10 @@ class OIDC_Admin {
 		// Check if environment variable is set and non-empty
 		// getenv() returns false if not set, or the string value (which could be empty)
 		$is_env_overridden = false;
-		if ( false !== getenv( $env_var ) && '' !== getenv( $env_var ) ) {
+		$env_value         = getenv( $env_var );
+		if ( false !== $env_value && '' !== $env_value ) {
 			$is_env_overridden = true;
+			$value             = $env_value;
 		}
 
 		// Special handling for client_id field - requires explicit opt-in for database storage
@@ -1458,19 +1484,13 @@ class OIDC_Admin {
 		$options = get_option( 'secure_oidc_login_settings', array() );
 		$field   = $args['field'];
 		$default = ! empty( $args['default'] );
-		$checked = ( $options[ $field ] ?? $default ) ? 'checked' : '';
+		$checked = Secure_OIDC_Login::get_bool_setting( $field, $options, $default ) ? 'checked' : '';
 
-		// Check if this setting is overridden by environment variable. Only
-		// recognized boolean values count as an override; unrecognized values fall
-		// back to the stored setting at runtime, so the UI must reflect that too.
+		// Only recognized boolean values lock the field. Invalid values fall back
+		// to the stored setting and remain editable, matching runtime behavior.
 		$env_var           = 'SECURE_OIDC_' . strtoupper( $field );
 		$env_value         = OIDC_Env::get_bool( $env_var );
 		$is_env_overridden = null !== $env_value;
-
-		if ( $is_env_overridden ) {
-			// Use env var value instead of database value
-			$checked = $env_value ? 'checked' : '';
-		}
 
 		// SECURITY WARNING: Show inline warning when email verification is disabled
 		if ( 'require_verified_email' === $field && ! $checked ) {
@@ -1702,8 +1722,8 @@ class OIDC_Admin {
 			<?php
 		}
 
-		// Check if native login is disabled
-		$disable_native_login = isset( $options['disable_native_login'] ) && $options['disable_native_login'];
+		// Check the effective setting, including recognized environment overrides.
+		$disable_native_login = Secure_OIDC_Login::get_bool_setting( 'disable_native_login', $options );
 
 		if ( $disable_native_login ) {
 			if ( empty( $client_id ) || empty( $authorization_endpoint ) || empty( $token_endpoint ) ) {
