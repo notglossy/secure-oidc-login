@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 - Tokens stored by earlier versions can no longer be read. With automatic token refresh enabled, users sign in again once their current access token expires.
+- With Single Logout enabled, users who were already signed in before the upgrade are signed out of WordPress only, not of the identity provider, the first time they log out. This stops once they have signed in again. On shared computers, have users sign out before you upgrade.
 - Old tokens stay in the database until each user's next login. To remove them now, delete the `wp_usermeta` rows whose `meta_value` starts with `enc:v2:`.
 - If you change identity provider, or your provider changes its issuer URL or issues new `sub` values, existing links must be reset with the new "Reset Identity Links" button. See "Changing Identity Provider" in the README.
 

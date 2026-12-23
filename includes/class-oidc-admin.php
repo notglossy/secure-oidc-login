@@ -138,9 +138,7 @@ class OIDC_Admin {
 			wp_die( esc_html__( 'Security verification failed. Please try again.', 'secure-oidc-login' ) );
 		}
 
-		// Sign out first: a back-channel logout can no longer find these users once
-		// they are unlinked, and an interrupted reset can simply be run again.
-		$count = $this->sign_out_linked_users() ? OIDC_User_Index::unlink_all_users() : false;
+		$count = $this->reset_identity_links();
 
 		error_log(
 			false === $count
@@ -156,28 +154,58 @@ class OIDC_Admin {
 	}
 
 	/**
-	 * Sign out every linked account except the current user's.
+	 * Sign out every linked account except the current one, then unlink them all.
 	 *
-	 * The current user keeps their session so they can finish changing provider.
-	 * Stored tokens are cleared for everyone, them included, because a refresh
-	 * at the new provider would fail and sign them out part-way through.
+	 * Stored tokens are cleared for everyone, the current user included, because a
+	 * refresh at the new provider would fail and sign them out part-way through.
+	 * Tracked IdP session IDs are cleared because they belong to the old provider.
 	 *
-	 * @return bool False if the linked accounts could not be read.
+	 * @return int|false Number of accounts that were linked, or false on failure.
 	 */
-	private function sign_out_linked_users(): bool {
+	private function reset_identity_links(): int|false {
+		// Sign out first: a back-channel logout can no longer find these users once
+		// they are unlinked, and an interrupted reset can simply be run again.
 		$user_ids = OIDC_User_Index::get_linked_user_ids();
 
 		if ( false === $user_ids ) {
 			return false;
 		}
 
+		$this->destroy_other_users_sessions( $user_ids );
+
+		if ( ! ( new OIDC_Token_Manager() )->clear_all_tokens()
+			|| ! OIDC_User_Index::delete_for_all_users( OIDC_Backchannel_Logout::SID_HASH_META_KEY ) ) {
+			return false;
+		}
+
+		// SECURITY: Signing out many users takes seconds, and someone can sign in
+		// meanwhile. Read the list again and repeat the sign-out after unlinking, so
+		// that session does not outlive its link.
+		$user_ids = OIDC_User_Index::get_linked_user_ids();
+
+		if ( false === $user_ids ) {
+			return false;
+		}
+
+		$count = OIDC_User_Index::unlink_all_users();
+
+		$this->destroy_other_users_sessions( $user_ids );
+
+		return $count;
+	}
+
+	/**
+	 * Destroy all sessions of the given users, except the current user's.
+	 *
+	 * The current user stays signed in so they can finish changing provider.
+	 *
+	 * @param array<int, int> $user_ids The WordPress user IDs.
+	 * @return void
+	 */
+	private function destroy_other_users_sessions( array $user_ids ): void {
 		foreach ( array_diff( $user_ids, array( get_current_user_id() ) ) as $user_id ) {
 			WP_Session_Tokens::get_instance( $user_id )->destroy_all();
 		}
-
-		( new OIDC_Token_Manager() )->clear_all_tokens();
-
-		return true;
 	}
 
 	/**

@@ -1868,6 +1868,64 @@ class OIDCAdminTest extends OIDCTestCase
         $this->assertSame(['secure_oidc_identity_links_reset', ['count' => 5]], $outcome);
         $this->assertSame([7, 9], $signed_out['oidc_subject'], 'Everyone but the current user (1) is signed out');
         $this->assertArrayHasKey('oidc_refresh_token', $signed_out);
+        $this->assertArrayHasKey('oidc_sid_hash', $signed_out, 'Session IDs of the old provider are forgotten');
+    }
+
+    /**
+     * Test someone who signs in while the reset runs is signed out as well.
+     */
+    public function testIdentityLinkResetSignsOutUsersWhoSignInMeanwhile(): void
+    {
+        $this->stubIdentityLinkReset();
+        Functions\when('set_transient')->justReturn(true);
+        $GLOBALS['wpdb']->col = ['1', '7'];
+        \WP_Session_Tokens::reset();
+        Functions\when('delete_metadata')->alias(function ($type, $id, $key) {
+            if ('oidc_access_token' === $key) {
+                // After the first sign-out: user 7 signs in again, user 9 for the first time.
+                $GLOBALS['wpdb']->col = ['1', '7', '9'];
+            } elseif ('oidc_subject' === $key) {
+                \WP_Session_Tokens::reset();
+            }
+            return true;
+        });
+
+        $this->assertSame('redirect', $this->runIdentityLinkReset());
+        $this->assertSame([7, 9], \WP_Session_Tokens::$destroyed_user_ids, 'Signed out after unlinking, except the current user (1)');
+    }
+
+    /**
+     * Test links are kept, and failure reported, when stored data cannot be deleted.
+     *
+     * @dataProvider resetCleanupKeys
+     */
+    public function testIdentityLinkResetStopsWhenCleanupFails(string $failing_key): void
+    {
+        $outcome = null;
+        $deleted = [];
+        $this->stubIdentityLinkReset();
+        Functions\when('set_transient')->alias(function ($key, $value) use (&$outcome) {
+            $outcome = $value;
+            return true;
+        });
+        $GLOBALS['wpdb']->col = ['1', '7'];
+        Functions\when('delete_metadata')->alias(function ($type, $id, $key) use (&$deleted, $failing_key) {
+            $deleted[] = $key;
+            $GLOBALS['wpdb']->last_error = $key === $failing_key ? 'server has gone away' : '';
+            return $key !== $failing_key;
+        });
+
+        $this->assertSame('redirect', $this->runIdentityLinkReset());
+        $this->assertSame(['count' => false], $outcome);
+        $this->assertNotContains('oidc_subject', $deleted);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function resetCleanupKeys(): array
+    {
+        return ['tokens' => ['oidc_id_token'], 'session IDs' => ['oidc_sid_hash']];
     }
 
     /**

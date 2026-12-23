@@ -303,9 +303,9 @@ class OIDC_Token_Manager {
 	/**
 	 * Clear all OIDC tokens for every user.
 	 *
-	 * @return void
+	 * @return bool False if any of the tokens could not be deleted.
 	 */
-	public function clear_all_tokens(): void {
+	public function clear_all_tokens(): bool {
 		$keys = array(
 			self::META_ACCESS_TOKEN,
 			self::META_ID_TOKEN,
@@ -315,8 +315,12 @@ class OIDC_Token_Manager {
 		);
 
 		foreach ( $keys as $key ) {
-			delete_metadata( 'user', 0, $key, '', true );
+			if ( ! OIDC_User_Index::delete_for_all_users( $key ) ) {
+				return false;
+			}
 		}
+
+		return true;
 	}
 
 	/**

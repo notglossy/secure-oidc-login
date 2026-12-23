@@ -390,9 +390,22 @@ class OIDCTokenManagerTest extends OIDCTestCase
         });
 
         $this->manager->clear_tokens(123);
-        $this->manager->clear_all_tokens();
+        $this->assertTrue($this->manager->clear_all_tokens());
 
         $this->assertSame($per_user, $for_all);
+    }
+
+    /**
+     * Test clear_all_tokens tells a database error from having nothing to delete.
+     */
+    public function testClearAllTokensReportsDatabaseErrors(): void
+    {
+        $GLOBALS['wpdb'] = new \wpdb();
+        Functions\when('delete_metadata')->justReturn(false);
+        $this->assertTrue($this->manager->clear_all_tokens());
+
+        $GLOBALS['wpdb']->last_error = 'server has gone away';
+        $this->assertFalse($this->manager->clear_all_tokens());
     }
 
     /**

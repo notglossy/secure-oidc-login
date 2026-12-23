@@ -279,6 +279,19 @@ class OIDC_User_Index {
 	}
 
 	/**
+	 * Delete a meta key from every user.
+	 *
+	 * @param string $meta_key The meta key.
+	 * @return bool False if the database reported an error. Finding no rows is a success.
+	 */
+	public static function delete_for_all_users( string $meta_key ): bool {
+		global $wpdb;
+
+		// delete_metadata() also returns false when there is nothing to delete.
+		return delete_metadata( 'user', 0, $meta_key, '', true ) || '' === $wpdb->last_error;
+	}
+
+	/**
 	 * Remove the identity link from every account.
 	 *
 	 * Index rows left behind are
