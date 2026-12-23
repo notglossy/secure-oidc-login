@@ -17,9 +17,22 @@ use Secure_OIDC_Login;
  * Tests for the get_setting() static method.
  *
  * @covers Secure_OIDC_Login::get_setting
+ * @covers Secure_OIDC_Login::get_bool_setting
  */
 class SecureOIDCLoginGetSettingTest extends OIDCTestCase
 {
+    protected function setUp(): void
+    {
+        parent::setUp();
+        putenv('SECURE_OIDC_TEST_BOOL');
+    }
+
+    protected function tearDown(): void
+    {
+        putenv('SECURE_OIDC_TEST_BOOL');
+        parent::tearDown();
+    }
+
     /**
      * Test that get_setting returns the database value directly.
      */
@@ -42,6 +55,41 @@ class SecureOIDCLoginGetSettingTest extends OIDCTestCase
     public function testGetSettingReturnsEmptyStringForMissingKey(): void
     {
         $this->assertSame('', Secure_OIDC_Login::get_setting('nonexistent', []));
+    }
+
+    /**
+     * Test recognized environment booleans override stored values.
+     */
+    public function testGetBoolSettingEnvironmentOverridesStoredValue(): void
+    {
+        putenv('SECURE_OIDC_TEST_BOOL=true');
+        $this->assertTrue(Secure_OIDC_Login::get_bool_setting('test_bool', ['test_bool' => false]));
+
+        putenv('SECURE_OIDC_TEST_BOOL=false');
+        $this->assertFalse(Secure_OIDC_Login::get_bool_setting('test_bool', ['test_bool' => true], true));
+    }
+
+    /**
+     * Test stored booleans and defaults when the environment is unset.
+     */
+    public function testGetBoolSettingUsesStoredValueThenDefaultWhenEnvironmentIsUnset(): void
+    {
+        $this->assertTrue(Secure_OIDC_Login::get_bool_setting('test_bool', ['test_bool' => true]));
+        $this->assertFalse(Secure_OIDC_Login::get_bool_setting('test_bool', ['test_bool' => false], true));
+        $this->assertFalse(Secure_OIDC_Login::get_bool_setting('test_bool'));
+        $this->assertTrue(Secure_OIDC_Login::get_bool_setting('test_bool', [], true));
+    }
+
+    /**
+     * Test invalid environment booleans use the same stored/default fallback.
+     */
+    public function testGetBoolSettingIgnoresInvalidEnvironmentValue(): void
+    {
+        putenv('SECURE_OIDC_TEST_BOOL=invalid');
+
+        $this->assertTrue(Secure_OIDC_Login::get_bool_setting('test_bool', ['test_bool' => true]));
+        $this->assertFalse(Secure_OIDC_Login::get_bool_setting('test_bool', ['test_bool' => false], true));
+        $this->assertTrue(Secure_OIDC_Login::get_bool_setting('test_bool', [], true));
     }
 
     /**

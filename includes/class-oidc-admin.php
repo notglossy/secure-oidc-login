@@ -696,6 +696,7 @@ class OIDC_Admin {
 			'oidc_user_section',
 			array(
 				'field'       => 'require_verified_email',
+				'default'     => true,
 				'description' => __( 'Require the identity provider to verify email addresses. Disable only for trusted IdPs.', 'secure-oidc-login' ),
 			)
 		);
@@ -849,23 +850,25 @@ class OIDC_Admin {
 		$provider_notice   = __( 'Changes to provider URLs, client credentials, token authentication method and discovery metadata were not saved.', 'secure-oidc-login' );
 
 		foreach ( $text_fields as $field ) {
-			$value = sanitize_text_field( $input[ $field ] ?? '' );
-
-			// SECURITY: Block saving credentials unless unsafe mode is explicitly enabled
-			// or the field is being set via environment variable
+			$env_var       = 'SECURE_OIDC_' . strtoupper( $field );
 			$is_credential = in_array( $field, $credential_fields, true );
-			if ( $is_credential ) {
-				$env_var           = 'SECURE_OIDC_' . strtoupper( $field );
-				$is_env_overridden = false !== getenv( $env_var ) && '' !== getenv( $env_var );
 
-				// If env var is set, don't allow database storage (ignore input)
-				if ( $is_env_overridden ) {
+			// Disabled inputs are omitted from POST, so always retain the stored
+			// value when the environment controls a field. Credentials are the
+			// exception: their database copies are cleared while env-managed.
+			if ( 'default_role' !== $field && false !== getenv( $env_var ) && '' !== getenv( $env_var ) ) {
+				if ( $is_credential ) {
 					// Never restore a database credential during a provider rollback.
 					unset( $existing_settings[ $field ] );
-					$sanitized[ $field ] = '';
-					continue;
 				}
+				$sanitized[ $field ] = $existing_settings[ $field ] ?? '';
+				continue;
+			}
 
+			$value = sanitize_text_field( $input[ $field ] ?? '' );
+
+			// SECURITY: Block saving credentials unless unsafe mode is explicitly enabled.
+			if ( $is_credential ) {
 				// If unsafe mode is not enabled, preserve existing value and block new values
 				if ( ! $this->is_unsafe_mode_enabled() ) {
 					$sanitized[ $field ] = $existing_settings[ $field ] ?? '';
@@ -959,11 +962,30 @@ class OIDC_Admin {
 		}
 
 		foreach ( $checkbox_fields as $field ) {
+			$env_var   = 'SECURE_OIDC_' . strtoupper( $field );
+			$env_value = OIDC_Env::get_bool( $env_var );
+
+			if ( null !== $env_value ) {
+				// Leave missing keys absent so their defaults apply when the override is removed.
+				if ( array_key_exists( $field, $existing_settings ) ) {
+					$sanitized[ $field ] = $existing_settings[ $field ];
+				}
+				continue;
+			}
+
 			$sanitized[ $field ] = ! empty( $input[ $field ] );
 		}
 
 		// Number fields with min/max validation
 		foreach ( $number_fields as $field => $constraints ) {
+			if ( 'token_refresh_buffer' !== $field ) {
+				$env_var = 'SECURE_OIDC_' . strtoupper( $field );
+				if ( false !== getenv( $env_var ) && '' !== getenv( $env_var ) ) {
+					$sanitized[ $field ] = $existing_settings[ $field ] ?? $constraints['default'];
+					continue;
+				}
+			}
+
 			$value = isset( $input[ $field ] ) ? (int) $input[ $field ] : $constraints['default'];
 
 			// Clamp to valid range
@@ -992,6 +1014,12 @@ class OIDC_Admin {
 		);
 
 		foreach ( $enum_fields as $field => $constraints ) {
+			$env_var = 'SECURE_OIDC_' . strtoupper( $field );
+			if ( false !== getenv( $env_var ) && '' !== getenv( $env_var ) ) {
+				$sanitized[ $field ] = $existing_settings[ $field ] ?? $constraints['default'];
+				continue;
+			}
+
 			$value = sanitize_text_field( $input[ $field ] ?? $constraints['default'] );
 
 			if ( ! in_array( $value, $constraints['allowed'], true ) ) {
@@ -1300,8 +1328,10 @@ class OIDC_Admin {
 		// Check if environment variable is set and non-empty
 		// getenv() returns false if not set, or the string value (which could be empty)
 		$is_env_overridden = false;
-		if ( false !== getenv( $env_var ) && '' !== getenv( $env_var ) ) {
+		$env_value         = getenv( $env_var );
+		if ( false !== $env_value && '' !== $env_value ) {
 			$is_env_overridden = true;
+			$value             = $env_value;
 		}
 
 		// Special handling for client_id field - requires explicit opt-in for database storage
@@ -1458,19 +1488,13 @@ class OIDC_Admin {
 		$options = get_option( 'secure_oidc_login_settings', array() );
 		$field   = $args['field'];
 		$default = ! empty( $args['default'] );
-		$checked = ( $options[ $field ] ?? $default ) ? 'checked' : '';
+		$checked = Secure_OIDC_Login::get_bool_setting( $field, $options, $default ) ? 'checked' : '';
 
-		// Check if this setting is overridden by environment variable. Only
-		// recognized boolean values count as an override; unrecognized values fall
-		// back to the stored setting at runtime, so the UI must reflect that too.
+		// Only recognized boolean values lock the field. Invalid values fall back
+		// to the stored setting and remain editable, matching runtime behavior.
 		$env_var           = 'SECURE_OIDC_' . strtoupper( $field );
 		$env_value         = OIDC_Env::get_bool( $env_var );
 		$is_env_overridden = null !== $env_value;
-
-		if ( $is_env_overridden ) {
-			// Use env var value instead of database value
-			$checked = $env_value ? 'checked' : '';
-		}
 
 		// SECURITY WARNING: Show inline warning when email verification is disabled
 		if ( 'require_verified_email' === $field && ! $checked ) {
@@ -1557,21 +1581,38 @@ class OIDC_Admin {
 	 * @param array<string, mixed> $args Field arguments including 'field', 'default', 'min', 'max', 'description'.
 	 */
 	public function render_number_field( array $args ): void {
-		$options = get_option( 'secure_oidc_login_settings', array() );
-		$field   = $args['field'];
-		$value   = $options[ $field ] ?? $args['default'] ?? '';
-		$min     = $args['min'] ?? '';
-		$max     = $args['max'] ?? '';
+		$field = $args['field'];
+		$min   = $args['min'] ?? '';
+		$max   = $args['max'] ?? '';
+
+		// Only max_age supports an environment override; the refresh buffer is database-only.
+		$env_value = 'max_age' === $field ? Secure_OIDC_Login::get_setting( 'max_age' ) : '';
+		if ( '' !== $env_value ) {
+			$value = max( 0, (int) $env_value );
+		} else {
+			$options = get_option( 'secure_oidc_login_settings', array() );
+			$value   = $options[ $field ] ?? $args['default'] ?? '';
+		}
 
 		printf(
-			'<input type="number" name="secure_oidc_login_settings[%s]" value="%s" class="small-text"%s%s>',
+			'<input type="number" name="secure_oidc_login_settings[%s]" value="%s" class="small-text"%s%s%s>',
 			esc_attr( $field ),
 			esc_attr( (string) $value ),
 			'' !== $min ? ' min="' . esc_attr( (string) $min ) . '"' : '',
-			'' !== $max ? ' max="' . esc_attr( (string) $max ) . '"' : ''
+			'' !== $max ? ' max="' . esc_attr( (string) $max ) . '"' : '',
+			'' !== $env_value ? ' disabled' : ''
 		);
 
-		if ( isset( $args['description'] ) ) {
+		if ( '' !== $env_value ) {
+			printf(
+				'<p class="description" style="color: #2271b1;">%s</p>',
+				sprintf(
+					/* translators: %s: environment variable name */
+					esc_html__( 'This setting is overridden by the %s environment variable.', 'secure-oidc-login' ),
+					'SECURE_OIDC_MAX_AGE'
+				)
+			);
+		} elseif ( isset( $args['description'] ) ) {
 			printf( '<p class="description">%s</p>', esc_html( $args['description'] ) );
 		}
 	}
@@ -1702,8 +1743,8 @@ class OIDC_Admin {
 			<?php
 		}
 
-		// Check if native login is disabled
-		$disable_native_login = isset( $options['disable_native_login'] ) && $options['disable_native_login'];
+		// Check the effective setting, including recognized environment overrides.
+		$disable_native_login = Secure_OIDC_Login::get_bool_setting( 'disable_native_login', $options );
 
 		if ( $disable_native_login ) {
 			if ( empty( $client_id ) || empty( $authorization_endpoint ) || empty( $token_endpoint ) ) {
@@ -1716,9 +1757,7 @@ class OIDC_Admin {
 				</div>
 				<?php
 			} else {
-				// Only show emergency access notice if bypass is actually enabled.
-				$bypass_enabled = getenv( 'SECURE_OIDC_ENABLE_EMERGENCY_BYPASS' );
-				if ( false !== $bypass_enabled && 'true' === strtolower( (string) $bypass_enabled ) ) {
+				if ( true === OIDC_Env::get_bool( 'SECURE_OIDC_ENABLE_EMERGENCY_BYPASS' ) ) {
 					?>
 					<div class="notice notice-info">
 						<p>

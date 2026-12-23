@@ -407,7 +407,7 @@ class OIDCAdminTest extends OIDCTestCase
     }
 
     /**
-     * Test sanitize_settings clears db credentials when env vars set.
+     * Test sanitize_settings clears stored credentials when env vars set.
      */
     public function testSanitizeSettingsClearsDbCredentialsWhenEnvVarsSet(): void
     {
@@ -525,13 +525,12 @@ class OIDCAdminTest extends OIDCTestCase
      */
     public function testRenderTextFieldShowsEnvVarOverrideMessage(): void
     {
-        Functions\when('get_option')->justReturn([]);
+        Functions\when('get_option')->justReturn(['client_id' => 'stored-client-id']);
         Functions\when('esc_attr')->alias(fn($v) => $v);
         Functions\when('esc_html')->alias(fn($v) => $v);
         Functions\when('esc_html__')->alias(fn($v, $d) => $v);
         Functions\when('__')->alias(fn($v, $d) => $v);
 
-        // Set env var
         putenv('SECURE_OIDC_CLIENT_ID=env-client-id');
 
         ob_start();
@@ -540,8 +539,9 @@ class OIDCAdminTest extends OIDCTestCase
 
         $this->assertStringContainsString('disabled', $output);
         $this->assertStringContainsString('overridden by', $output);
+        $this->assertStringContainsString('value="env-client-id"', $output);
+        $this->assertStringNotContainsString('value="stored-client-id"', $output);
 
-        // Clean up
         putenv('SECURE_OIDC_CLIENT_ID');
     }
 
@@ -1017,6 +1017,44 @@ class OIDCAdminTest extends OIDCTestCase
         $this->assertStringNotContainsString('checked', $output);
     }
 
+    public function testVerifiedEmailStaysEnabledOnUnrelatedSaveAfterOverrideRemoval(): void
+    {
+        $_POST['_wpnonce'] = 'valid-nonce';
+        putenv('SECURE_OIDC_REQUIRE_VERIFIED_EMAIL=false');
+
+        try {
+            $settings = $this->admin->sanitize_settings([]);
+            $this->assertArrayNotHasKey('require_verified_email', $settings);
+            putenv('SECURE_OIDC_REQUIRE_VERIFIED_EMAIL');
+
+            Functions\when('get_option')->justReturn($settings);
+            Functions\when('esc_attr')->alias(fn($v) => $v);
+            Functions\when('esc_html')->alias(fn($v) => $v);
+            $field = $this->registeredSettingsFields()['require_verified_email'];
+            ob_start();
+            $field['callback']($field['args']);
+            $output = ob_get_clean();
+
+            $this->assertStringNotContainsString('Security Warning:', $output);
+            $this->assertStringNotContainsString(' disabled', $output);
+            $this->assertSame(1, preg_match(
+                '/<input type="checkbox" name="secure_oidc_login_settings\[require_verified_email\]" value="([^"]+)" checked\b/',
+                $output,
+                $matches
+            ));
+
+            $saved = $this->admin->sanitize_settings([
+                'login_button_text' => 'Sign in',
+                'require_verified_email' => $matches[1],
+            ]);
+            $this->assertSame('Sign in', $saved['login_button_text']);
+            $this->assertTrue($saved['require_verified_email']);
+        } finally {
+            putenv('SECURE_OIDC_REQUIRE_VERIFIED_EMAIL');
+            unset($_POST['_wpnonce']);
+        }
+    }
+
     /**
      * Test render_checkbox_field shows security warning when require_verified_email is disabled.
      */
@@ -1027,10 +1065,13 @@ class OIDCAdminTest extends OIDCTestCase
         Functions\when('esc_html')->alias(fn($v) => $v);
         Functions\when('esc_html__')->alias(fn($v, $d) => $v);
 
+        $field = $this->registeredSettingsFields()['require_verified_email'];
         ob_start();
-        $this->admin->render_checkbox_field(['field' => 'require_verified_email']);
+        $field['callback']($field['args']);
         $output = ob_get_clean();
 
+        $this->assertStringContainsString('type="checkbox"', $output);
+        $this->assertStringNotContainsString('checked', $output);
         $this->assertStringContainsString('Security Warning:', $output);
         $this->assertStringContainsString('account takeover', $output);
     }
@@ -1070,6 +1111,109 @@ class OIDCAdminTest extends OIDCTestCase
 
         $this->assertStringContainsString('Allow automatic user creation', $output);
         $this->assertStringContainsString('class="description"', $output);
+    }
+
+    /**
+     * Locked and unlocked checkboxes render the same effective value as runtime.
+     *
+     * @dataProvider checkboxEnvironmentProvider
+     */
+    public function testRenderCheckboxFieldUsesEffectiveBooleanValue(
+        ?string $environmentValue,
+        bool $storedValue,
+        bool $expectedChecked,
+        bool $expectedDisabled
+    ): void {
+        Functions\when('get_option')->justReturn(['enable_single_logout' => $storedValue]);
+        Functions\when('esc_attr')->alias(fn($v) => $v);
+        Functions\when('esc_html')->alias(fn($v) => $v);
+        Functions\when('esc_html__')->alias(fn($v, $d) => $v);
+
+        if (null === $environmentValue) {
+            putenv('SECURE_OIDC_ENABLE_SINGLE_LOGOUT');
+        } else {
+            putenv('SECURE_OIDC_ENABLE_SINGLE_LOGOUT=' . $environmentValue);
+        }
+
+        try {
+            ob_start();
+            $this->admin->render_checkbox_field(['field' => 'enable_single_logout']);
+            $output = (string) ob_get_clean();
+
+            $this->assertSame($expectedChecked, str_contains($output, 'value="1" checked'));
+            $this->assertSame($expectedDisabled, str_contains($output, ' disabled'));
+            $this->assertSame($expectedDisabled, str_contains($output, 'overridden by'));
+        } finally {
+            putenv('SECURE_OIDC_ENABLE_SINGLE_LOGOUT');
+        }
+    }
+
+    /**
+     * @return array<string, array{?string, bool, bool, bool}>
+     */
+    public static function checkboxEnvironmentProvider(): array
+    {
+        return [
+            'true override' => ['true', false, true, true],
+            'false override' => ['false', true, false, true],
+            'unset with stored true' => [null, true, true, false],
+            'unset with stored false' => [null, false, false, false],
+            'invalid with stored true' => ['invalid', true, true, false],
+            'invalid with stored false' => ['invalid', false, false, false],
+        ];
+    }
+
+    /**
+     * @dataProvider numberFieldEnvironmentProvider
+     */
+    public function testRenderNumberFieldUsesEffectiveValue(
+        string $field,
+        ?string $environmentValue,
+        int $expectedValue,
+        bool $locked
+    ): void {
+        Functions\when('get_option')->justReturn([$field => 600]);
+        Functions\when('esc_attr')->alias(fn($v) => htmlspecialchars((string) $v, ENT_QUOTES));
+        Functions\when('esc_html')->alias(fn($v) => htmlspecialchars($v, ENT_QUOTES));
+        Functions\when('esc_html__')->alias(fn($v, $d) => $v);
+
+        $variable = 'SECURE_OIDC_' . strtoupper($field);
+        $previous = getenv($variable);
+        putenv(null === $environmentValue ? $variable : $variable . '=' . $environmentValue);
+        try {
+            ob_start();
+            $this->admin->render_number_field([
+                'field' => $field,
+                'description' => 'Seconds & limits',
+            ]);
+            $output = (string) ob_get_clean();
+        } finally {
+            putenv(false === $previous ? $variable : $variable . '=' . $previous);
+        }
+
+        $this->assertStringContainsString('value="' . $expectedValue . '"', $output);
+        $this->assertSame($locked, str_contains($output, ' disabled'));
+        $this->assertSame($locked, str_contains($output, "This setting is overridden by the {$variable} environment variable."));
+        $this->assertStringNotContainsString('<script>', $output);
+        if (!$locked) {
+            $this->assertStringContainsString('Seconds &amp; limits', $output);
+        }
+    }
+
+    /**
+     * @return array<string, array{string, ?string, int, bool}>
+     */
+    public static function numberFieldEnvironmentProvider(): array
+    {
+        return [
+            'zero disables authentication age' => ['max_age', '0', 0, true],
+            'positive age' => ['max_age', '900', 900, true],
+            'negative age is off' => ['max_age', '-60', 0, true],
+            'only the integer value is displayed' => ['max_age', '120"><script>', 120, true],
+            'empty override' => ['max_age', '', 600, false],
+            'unset override' => ['max_age', null, 600, false],
+            'refresh buffer ignores environment' => ['token_refresh_buffer', '900', 600, false],
+        ];
     }
 
     /**
@@ -1268,12 +1412,61 @@ class OIDCAdminTest extends OIDCTestCase
     }
 
     /**
-     * Test admin_notices shows emergency bypass notice when bypass enabled.
+     * Native-login warnings follow the effective boolean setting.
+     *
+     * @dataProvider nativeLoginNoticeEnvironmentProvider
      */
-    public function testAdminNoticesShowsBypassNoticeWhenBypassEnabled(): void
-    {
-        putenv('SECURE_OIDC_ENABLE_EMERGENCY_BYPASS=true');
+    public function testAdminNoticesUseEffectiveNativeLoginSetting(
+        ?string $environmentValue,
+        bool $storedValue,
+        bool $expectWarning
+    ): void {
+        Functions\when('get_option')->justReturn(['disable_native_login' => $storedValue]);
+        Functions\when('esc_html')->alias(fn($v) => $v);
+        Functions\when('esc_html__')->alias(fn($v, $d) => $v);
+        Functions\when('esc_attr')->alias(fn($v) => $v);
+        Functions\when('get_transient')->justReturn(false);
 
+        if (null === $environmentValue) {
+            putenv('SECURE_OIDC_DISABLE_NATIVE_LOGIN');
+        } else {
+            putenv('SECURE_OIDC_DISABLE_NATIVE_LOGIN=' . $environmentValue);
+        }
+        $_GET['page'] = 'secure-oidc-login';
+
+        try {
+            ob_start();
+            $this->admin->admin_notices();
+            $output = (string) ob_get_clean();
+
+            $this->assertSame($expectWarning, str_contains($output, 'Users may be locked out'));
+        } finally {
+            putenv('SECURE_OIDC_DISABLE_NATIVE_LOGIN');
+            unset($_GET['page']);
+        }
+    }
+
+    /**
+     * @return array<string, array{?string, bool, bool}>
+     */
+    public static function nativeLoginNoticeEnvironmentProvider(): array
+    {
+        return [
+            'true override' => ['true', false, true],
+            'false override' => ['false', true, false],
+            'unset fallback' => [null, true, true],
+            'invalid true fallback' => ['invalid', true, true],
+            'invalid false fallback' => ['invalid', false, false],
+        ];
+    }
+
+    /**
+     * Show the emergency URL only when the bypass is explicitly enabled.
+     *
+     * @dataProvider bypassNoticeEnvironmentProvider
+     */
+    public function testAdminNoticesUseEmergencyBypassSetting(?string $value, bool $enabled): void
+    {
         Functions\when('get_option')->justReturn([
             'disable_native_login' => true,
             'client_id' => 'test-client',
@@ -1289,47 +1482,56 @@ class OIDCAdminTest extends OIDCTestCase
         Functions\when('admin_url')->justReturn('https://example.com/wp-admin/');
         Functions\when('wp_nonce_field')->justReturn(null);
 
+        $previousBypass = getenv('SECURE_OIDC_ENABLE_EMERGENCY_BYPASS');
+        $previousNative = getenv('SECURE_OIDC_DISABLE_NATIVE_LOGIN');
+        $previousPage = $_GET['page'] ?? null;
+        putenv('SECURE_OIDC_DISABLE_NATIVE_LOGIN=true');
+        putenv('SECURE_OIDC_ENABLE_EMERGENCY_BYPASS' . (null === $value ? '' : '=' . $value));
         $_GET['page'] = 'secure-oidc-login';
 
         ob_start();
-        $this->admin->admin_notices();
-        $output = ob_get_clean();
+        try {
+            $this->admin->admin_notices();
+            $output = (string) ob_get_contents();
+        } finally {
+            ob_end_clean();
+            putenv('SECURE_OIDC_ENABLE_EMERGENCY_BYPASS' . (false === $previousBypass ? '' : '=' . $previousBypass));
+            putenv('SECURE_OIDC_DISABLE_NATIVE_LOGIN' . (false === $previousNative ? '' : '=' . $previousNative));
+            if (null === $previousPage) {
+                unset($_GET['page']);
+            } else {
+                $_GET['page'] = $previousPage;
+            }
+        }
 
-        $this->assertStringContainsString('notice-info', $output);
-        $this->assertStringContainsString('Emergency admin access', $output);
-        $this->assertStringContainsString('?native=1', $output);
-
-        putenv('SECURE_OIDC_ENABLE_EMERGENCY_BYPASS');
+        if ($enabled) {
+            $this->assertStringContainsString('notice-info', $output);
+            $this->assertStringContainsString('Emergency admin access', $output);
+            $this->assertStringContainsString('https://example.com/wp-login.php?native=1', $output);
+        } else {
+            $this->assertStringNotContainsString('Emergency admin access', $output);
+            $this->assertStringNotContainsString('?native=1', $output);
+        }
     }
 
     /**
-     * Test admin_notices does not show bypass notice when bypass disabled.
+     * @return array<string, array{?string, bool}>
      */
-    public function testAdminNoticesDoesNotShowBypassNoticeWhenBypassDisabled(): void
+    public static function bypassNoticeEnvironmentProvider(): array
     {
-        putenv('SECURE_OIDC_ENABLE_EMERGENCY_BYPASS');
-
-        Functions\when('get_option')->justReturn([
-            'disable_native_login' => true,
-            'client_id' => 'test-client',
-            'authorization_endpoint' => 'https://idp.example.com/authorize',
-            'token_endpoint' => 'https://idp.example.com/token',
-        ]);
-        Functions\when('esc_html')->alias(fn($v) => $v);
-        Functions\when('esc_html__')->alias(fn($v, $d) => $v);
-        Functions\when('esc_attr')->alias(fn($v) => $v);
-        Functions\when('get_transient')->justReturn(false);
-        Functions\when('set_transient')->justReturn(true);
-        Functions\when('admin_url')->justReturn('https://example.com/wp-admin/');
-        Functions\when('wp_nonce_field')->justReturn(null);
-
-        $_GET['page'] = 'secure-oidc-login';
-
-        ob_start();
-        $this->admin->admin_notices();
-        $output = ob_get_clean();
-
-        $this->assertStringNotContainsString('Emergency admin access', $output);
+        return [
+            'true' => ['true', true],
+            'one' => ['1', true],
+            'yes' => ['yes', true],
+            'on' => ['on', true],
+            'mixed case' => ['YeS', true],
+            'false' => ['false', false],
+            'zero' => ['0', false],
+            'no' => ['no', false],
+            'off' => ['off', false],
+            'invalid' => ['invalid', false],
+            'unset' => [null, false],
+        ];
     }
 
     // =========================================================================
@@ -1518,6 +1720,202 @@ class OIDCAdminTest extends OIDCTestCase
         $result = $this->admin->sanitize_settings($input);
 
         $this->assertSame('client_secret_basic', $result['token_endpoint_auth_method']);
+    }
+
+    /**
+     * Every environment-controlled field retains its stored value when locked,
+     * except credentials, whose database copies are cleared.
+     *
+     * @dataProvider overriddenSubmissionProvider
+     */
+    public function testSanitizeSettingsPreservesAllOverriddenFields(bool $submitInput): void
+    {
+        $stored = [
+            'client_id' => 'stored-client-id',
+            'client_secret' => 'stored-client-secret',
+            'scope' => 'stored-scope',
+            'acr_values' => 'stored-acr',
+            'login_button_text' => 'Stored login',
+            'username_claim' => 'stored_username',
+            'email_claim' => 'stored_email',
+            'first_name_claim' => 'stored_first_name',
+            'last_name_claim' => 'stored_last_name',
+            'default_role' => 'subscriber',
+            'allowed_email_domains' => 'stored.example.com',
+            'authorization_endpoint' => 'https://stored.example.com/authorize',
+            'token_endpoint' => 'https://stored.example.com/token',
+            'userinfo_endpoint' => 'https://stored.example.com/userinfo',
+            'end_session_endpoint' => 'https://stored.example.com/logout',
+            'jwks_uri' => 'https://stored.example.com/jwks',
+            'issuer' => 'https://stored.example.com',
+            'enable_single_logout' => true,
+            'create_users' => false,
+            'require_verified_email' => true,
+            'disable_native_login' => false,
+            'enable_auto_token_refresh' => true,
+            'enforce_refresh_token_rotation' => false,
+            'enforce_acr' => true,
+            'remember_user' => false,
+            'enable_backchannel_logout' => true,
+            'token_refresh_buffer' => 300,
+            'max_age' => 120,
+            'token_endpoint_auth_method' => 'client_secret_basic',
+            'prompt' => 'consent',
+        ];
+        $environment = [
+            'client_id' => 'environment-client-id',
+            'client_secret' => 'environment-client-secret',
+            'scope' => 'environment-scope',
+            'acr_values' => 'environment-acr',
+            'login_button_text' => 'Environment login',
+            'username_claim' => 'environment_username',
+            'email_claim' => 'environment_email',
+            'first_name_claim' => 'environment_first_name',
+            'last_name_claim' => 'environment_last_name',
+            'default_role' => 'administrator',
+            'allowed_email_domains' => 'environment.example.com',
+            'authorization_endpoint' => 'https://environment.example.com/authorize',
+            'token_endpoint' => 'https://environment.example.com/token',
+            'userinfo_endpoint' => 'https://environment.example.com/userinfo',
+            'end_session_endpoint' => 'https://environment.example.com/logout',
+            'jwks_uri' => 'https://environment.example.com/jwks',
+            'issuer' => 'https://environment.example.com',
+            'enable_single_logout' => 'false',
+            'create_users' => 'true',
+            'require_verified_email' => 'false',
+            'disable_native_login' => 'true',
+            'enable_auto_token_refresh' => 'false',
+            'enforce_refresh_token_rotation' => 'true',
+            'enforce_acr' => 'false',
+            'remember_user' => 'true',
+            'enable_backchannel_logout' => 'false',
+            'token_refresh_buffer' => '3600',
+            'max_age' => '600',
+            'token_endpoint_auth_method' => 'client_secret_post',
+            'prompt' => 'login',
+        ];
+        $submitted = [
+            'client_id' => 'submitted-client-id',
+            'client_secret' => 'submitted-client-secret',
+            'scope' => 'submitted-scope',
+            'acr_values' => 'submitted-acr',
+            'login_button_text' => 'Submitted login',
+            'username_claim' => 'submitted_username',
+            'email_claim' => 'submitted_email',
+            'first_name_claim' => 'submitted_first_name',
+            'last_name_claim' => 'submitted_last_name',
+            'default_role' => 'editor',
+            'allowed_email_domains' => 'submitted.example.com',
+            'authorization_endpoint' => 'https://submitted.example.com/authorize',
+            'token_endpoint' => 'https://submitted.example.com/token',
+            'userinfo_endpoint' => 'https://submitted.example.com/userinfo',
+            'end_session_endpoint' => 'https://submitted.example.com/logout',
+            'jwks_uri' => 'https://submitted.example.com/jwks',
+            'issuer' => 'https://submitted.example.com',
+            'enable_single_logout' => '0',
+            'create_users' => '1',
+            'require_verified_email' => '0',
+            'disable_native_login' => '1',
+            'enable_auto_token_refresh' => '0',
+            'enforce_refresh_token_rotation' => '1',
+            'enforce_acr' => '0',
+            'remember_user' => '1',
+            'enable_backchannel_logout' => '0',
+            'token_refresh_buffer' => '600',
+            'max_age' => '900',
+            'token_endpoint_auth_method' => 'client_secret_post',
+            'prompt' => 'select_account',
+        ];
+
+        Functions\when('get_option')->justReturn($stored);
+        Functions\when('current_user_can')->justReturn(true);
+        Functions\when('wp_verify_nonce')->justReturn(true);
+        $_POST['_wpnonce'] = 'valid-nonce';
+
+        foreach ($environment as $field => $value) {
+            putenv('SECURE_OIDC_' . strtoupper($field) . '=' . $value);
+        }
+
+        try {
+            $result = $this->admin->sanitize_settings($submitInput ? $submitted : []);
+
+            $expected = $stored;
+            $expected['client_id'] = '';
+            $expected['client_secret'] = '';
+            $expected['default_role'] = $submitInput ? 'editor' : '';
+            $expected['token_refresh_buffer'] = $submitInput ? 600 : 300;
+
+            foreach ($expected as $field => $value) {
+                $this->assertSame($value, $result[$field], $field);
+            }
+        } finally {
+            foreach (array_keys($environment) as $field) {
+                putenv('SECURE_OIDC_' . strtoupper($field));
+            }
+            unset($_POST['_wpnonce']);
+        }
+    }
+
+    /**
+     * @dataProvider overriddenSubmissionProvider
+     */
+    public function testSanitizeSettingsLeavesUnsetOverriddenCheckboxesAbsent(bool $submitInput): void
+    {
+        $_POST['_wpnonce'] = 'valid-nonce';
+        putenv('SECURE_OIDC_REMEMBER_USER=false');
+        putenv('SECURE_OIDC_REQUIRE_VERIFIED_EMAIL=false');
+        putenv('SECURE_OIDC_CREATE_USERS=true');
+
+        try {
+            $result = $this->admin->sanitize_settings($submitInput ? [
+                'remember_user' => '0',
+                'require_verified_email' => '0',
+                'create_users' => '1',
+            ] : []);
+
+            $this->assertArrayNotHasKey('remember_user', $result);
+            $this->assertArrayNotHasKey('require_verified_email', $result);
+            $this->assertArrayNotHasKey('create_users', $result);
+        } finally {
+            putenv('SECURE_OIDC_REMEMBER_USER');
+            putenv('SECURE_OIDC_REQUIRE_VERIFIED_EMAIL');
+            putenv('SECURE_OIDC_CREATE_USERS');
+            unset($_POST['_wpnonce']);
+        }
+
+        $this->assertTrue(\Secure_OIDC_Login::get_bool_setting('remember_user', $result, true));
+        $this->assertTrue(\Secure_OIDC_Login::get_bool_setting('require_verified_email', $result, true));
+        $this->assertFalse(\Secure_OIDC_Login::get_bool_setting('create_users', $result));
+    }
+
+    public function testSanitizeSettingsAcceptsCheckboxChangesWithInvalidOverrides(): void
+    {
+        Functions\when('get_option')->justReturn(['remember_user' => false, 'create_users' => true]);
+        $_POST['_wpnonce'] = 'valid-nonce';
+        putenv('SECURE_OIDC_REMEMBER_USER=invalid');
+        putenv('SECURE_OIDC_CREATE_USERS=invalid');
+
+        try {
+            $result = $this->admin->sanitize_settings(['remember_user' => '1']);
+
+            $this->assertTrue($result['remember_user']);
+            $this->assertFalse($result['create_users']);
+        } finally {
+            putenv('SECURE_OIDC_REMEMBER_USER');
+            putenv('SECURE_OIDC_CREATE_USERS');
+            unset($_POST['_wpnonce']);
+        }
+    }
+
+    /**
+     * @return array<string, array{bool}>
+     */
+    public static function overriddenSubmissionProvider(): array
+    {
+        return [
+            'disabled fields omitted' => [false],
+            'disabled fields submitted by a crafted request' => [true],
+        ];
     }
 
     // =========================================================================
@@ -1786,10 +2184,7 @@ class OIDCAdminTest extends OIDCTestCase
         $this->assertStringContainsString('value=""', $output);
     }
 
-    /**
-     * Test register_settings registers the signing algorithm hidden field.
-     */
-    public function testRegisterSettingsRegistersSigningAlgField(): void
+    private function registeredSettingsFields(): array
     {
         $registered_fields = [];
 
@@ -1801,11 +2196,21 @@ class OIDCAdminTest extends OIDCTestCase
             $registered_fields[$id] = [
                 'title' => $title,
                 'callback' => $callback,
+                'args' => $args,
                 'section' => $section,
             ];
         });
 
         $this->admin->register_settings();
+        return $registered_fields;
+    }
+
+    /**
+     * Test register_settings registers the signing algorithm hidden field.
+     */
+    public function testRegisterSettingsRegistersSigningAlgField(): void
+    {
+        $registered_fields = $this->registeredSettingsFields();
 
         $this->assertArrayHasKey('id_token_signing_alg_values_supported', $registered_fields);
         $this->assertSame('', $registered_fields['id_token_signing_alg_values_supported']['title']);

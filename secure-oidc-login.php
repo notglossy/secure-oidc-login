@@ -208,6 +208,16 @@ class Secure_OIDC_Login {
 	}
 
 	/**
+	 * Load stored settings, allowing environment-only installs without an option.
+	 *
+	 * @return array<string, mixed> Stored settings before environment overrides.
+	 */
+	private static function load_settings(): array {
+		$options = get_option( 'secure_oidc_login_settings', array() );
+		return is_array( $options ) ? $options : array();
+	}
+
+	/**
 	 * Get a plugin setting value, checking environment variables first.
 	 *
 	 * Environment variables take precedence over database settings for sensitive values.
@@ -270,6 +280,27 @@ class Secure_OIDC_Login {
 		}
 
 		return hash( 'sha256', $issuer ) === $options['authorization_response_iss_issuer_hash'];
+	}
+
+	/**
+	 * Get a boolean plugin setting, checking environment variables first.
+	 *
+	 * Recognized environment values take precedence over the stored setting.
+	 * Unset, empty, or invalid environment values fall back to the stored value,
+	 * then to the supplied default when the setting is absent.
+	 *
+	 * @param string              $option_key The settings array key to retrieve.
+	 * @param array<string,mixed> $options    The full options array from get_option().
+	 * @param bool                $default_value Default when neither source provides a value.
+	 * @return bool The resolved setting value.
+	 */
+	public static function get_bool_setting( string $option_key, array $options = array(), bool $default_value = false ): bool {
+		$env_value = OIDC_Env::get_bool( 'SECURE_OIDC_' . strtoupper( $option_key ) );
+		if ( null !== $env_value ) {
+			return $env_value;
+		}
+
+		return (bool) ( $options[ $option_key ] ?? $default_value );
 	}
 
 	/**
@@ -341,7 +372,7 @@ class Secure_OIDC_Login {
 	 * Only displays if OIDC is properly configured.
 	 */
 	public function add_login_button(): void {
-		$options = get_option( 'secure_oidc_login_settings' );
+		$options = self::load_settings();
 
 		// Check for required settings, including environment variables
 		$client_id              = self::get_setting( 'client_id', $options );
@@ -352,17 +383,14 @@ class Secure_OIDC_Login {
 		}
 
 		// Setup login button
-		$button_text = __( 'Login with SSO', 'secure-oidc-login' );
-		if ( ! empty( $options['login_button_text'] ) ) {
-			$button_text = $options['login_button_text'];
+		$button_text = self::get_setting( 'login_button_text', $options );
+		if ( empty( $button_text ) ) {
+			$button_text = __( 'Login with SSO', 'secure-oidc-login' );
 		}
 		$login_url = add_query_arg( 'oidc_login', '1', wp_login_url() );
 
 		// Check if native login is disabled (keep if-then for clarity)
-		$disable_native = false;
-		if ( ! empty( $options['disable_native_login'] ) && ! $this->is_emergency_bypass_active() ) {
-			$disable_native = true;
-		}
+		$disable_native = self::get_bool_setting( 'disable_native_login', $options ) && ! $this->is_emergency_bypass_active();
 
 		if ( $disable_native ) {
 			// OIDC-only mode: Display button prominently (replaces form fields)
@@ -402,15 +430,15 @@ class Secure_OIDC_Login {
 	 * Check if emergency bypass is active via URL parameter.
 	 *
 	 * SECURITY: This bypass mechanism allows administrators to regain access
-	 * if OIDC configuration fails. The bypass is controlled by the environment
-	 * variable SECURE_OIDC_ENABLE_EMERGENCY_BYPASS which must be set to 'true'
-	 * to enable the bypass functionality. This is disabled by default.
+	 * if OIDC configuration fails. Set SECURE_OIDC_ENABLE_EMERGENCY_BYPASS
+	 * to 'true', '1', 'yes', or 'on' (case-insensitive) to enable the bypass.
+	 * It is disabled by default.
 	 *
 	 * When enabled, the ?native=1 URL parameter allows native WordPress login.
 	 * Checks both GET and POST parameters to handle the case where the login
 	 * form is submitted (POST) after loading the page with ?native=1 (GET).
 	 *
-	 * @since 0.5.0 Requires SECURE_OIDC_ENABLE_EMERGENCY_BYPASS=true to function.
+	 * @since 0.5.0 Requires explicit opt-in via SECURE_OIDC_ENABLE_EMERGENCY_BYPASS.
 	 *
 	 * @return bool True if emergency bypass is enabled and parameter is present.
 	 */
@@ -436,9 +464,9 @@ class Secure_OIDC_Login {
 	 * Injects CSS to hide username/password fields unless emergency bypass is active.
 	 */
 	public function hide_native_login_form(): void {
-		$options = get_option( 'secure_oidc_login_settings' );
+		$options = self::load_settings();
 
-		if ( empty( $options['disable_native_login'] ) ) {
+		if ( ! self::get_bool_setting( 'disable_native_login', $options ) ) {
 			return;
 		}
 
@@ -509,9 +537,9 @@ class Secure_OIDC_Login {
 			return $user;
 		}
 
-		$options = get_option( 'secure_oidc_login_settings' );
+		$options = self::load_settings();
 
-		if ( empty( $options['disable_native_login'] ) ) {
+		if ( ! self::get_bool_setting( 'disable_native_login', $options ) ) {
 			return $user;
 		}
 
@@ -605,7 +633,7 @@ class Secure_OIDC_Login {
 		// Record this login attempt
 		$this->rate_limiter->record_attempt( 'login' );
 
-		$options = get_option( 'secure_oidc_login_settings' );
+		$options = self::load_settings();
 
 		// Get settings with environment variable support
 		$client_id              = self::get_setting( 'client_id', $options );
@@ -646,10 +674,9 @@ class Secure_OIDC_Login {
 		$code_challenge = $this->generate_code_challenge( $code_verifier );
 
 		$redirect_uri = self::get_callback_url();
-		$scope        = 'openid email profile';
-
-		if ( ! empty( $options['scope'] ) ) {
-			$scope = $options['scope'];
+		$scope        = self::get_setting( 'scope', $options );
+		if ( empty( $scope ) ) {
+			$scope = 'openid email profile';
 		}
 
 		$acr_values = self::get_setting( 'acr_values', $options );
@@ -795,10 +822,7 @@ class Secure_OIDC_Login {
 		delete_transient( 'oidc_state_' . $state );
 		$this->clear_state_cookie();
 
-		$options = get_option( 'secure_oidc_login_settings' );
-		if ( ! is_array( $options ) ) {
-			$options = array();
-		}
+		$options = self::load_settings();
 
 		// SECURITY: Validate the RFC 9207 `iss` authorization response parameter before
 		// processing the response. This defends against IdP mix-up attacks: a response
@@ -933,7 +957,7 @@ class Secure_OIDC_Login {
 		// 1. Single logout is enabled (existing behavior), OR
 		// 2. Auto token refresh is enabled (new M3 feature)
 		if ( ! empty( $tokens['refresh_token'] ) &&
-			( ! empty( $options['enable_single_logout'] ) || ! empty( $options['enable_auto_token_refresh'] ) ) ) {
+			( self::get_bool_setting( 'enable_single_logout', $options ) || self::get_bool_setting( 'enable_auto_token_refresh', $options ) ) ) {
 			$tokens_to_store['refresh_token'] = $tokens['refresh_token'];
 		}
 
@@ -957,7 +981,7 @@ class Secure_OIDC_Login {
 		// Establish WordPress session. "Remember" controls the auth cookie lifetime:
 		// enabled (default) gives WordPress's 14-day persistent cookie, disabled gives
 		// a session cookie that aligns the WP session more closely with the IdP session.
-		$remember = ! isset( $options['remember_user'] ) || ! empty( $options['remember_user'] );
+		$remember = self::get_bool_setting( 'remember_user', $options, true );
 
 		/**
 		 * Filter whether the OIDC login should set a persistent ("remember me") auth cookie.
@@ -1013,14 +1037,14 @@ class Secure_OIDC_Login {
 			return;
 		}
 
-		$options = get_option( 'secure_oidc_login_settings' );
+		$options = self::load_settings();
 
 		// Get settings with environment variable support
 		$end_session_endpoint = self::get_setting( 'end_session_endpoint', $options );
 
 		// Get ID token before clearing (needed for single logout)
 		$id_token = '';
-		if ( ! empty( $end_session_endpoint ) && ! empty( $options['enable_single_logout'] ) ) {
+		if ( ! empty( $end_session_endpoint ) && self::get_bool_setting( 'enable_single_logout', $options ) ) {
 			$maybe_id_token = $this->token_manager->get_id_token( $user_id );
 			if ( ! is_wp_error( $maybe_id_token ) ) {
 				$id_token = $maybe_id_token;
@@ -1071,10 +1095,10 @@ class Secure_OIDC_Login {
 			return;
 		}
 
-		$options = get_option( 'secure_oidc_login_settings' );
+		$options = self::load_settings();
 
 		// Check if auto-refresh is enabled
-		if ( empty( $options['enable_auto_token_refresh'] ) ) {
+		if ( ! self::get_bool_setting( 'enable_auto_token_refresh', $options ) ) {
 			return;
 		}
 
