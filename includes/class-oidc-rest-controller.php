@@ -409,8 +409,6 @@ class OIDC_REST_Controller extends WP_REST_Controller {
 		$scheme = strtolower( $parsed['scheme'] ?? '' );
 		$host   = $parsed['host'];
 
-		// Check HTTPS requirement (can be bypassed with SECURE_OIDC_ALLOW_INSECURE_DISCOVERY for testing)
-		$allow_insecure = getenv( 'SECURE_OIDC_ALLOW_INSECURE_DISCOVERY' );
 		if ( 'https' !== $scheme && 'http' !== $scheme ) {
 			return new WP_Error(
 				'invalid_scheme',
@@ -419,14 +417,20 @@ class OIDC_REST_Controller extends WP_REST_Controller {
 			);
 		}
 
-		if ( 'https' !== $scheme ) {
-			if ( false === $allow_insecure || 'true' !== strtolower( (string) $allow_insecure ) ) {
+		if ( ! OIDC_Url::is_allowed_endpoint( $url ) ) {
+			if ( false === filter_var( $url, FILTER_VALIDATE_URL ) ) {
 				return new WP_Error(
-					'https_required',
-					__( 'Discovery URL must use HTTPS. Set SECURE_OIDC_ALLOW_INSECURE_DISCOVERY=true to allow HTTP for testing.', 'secure-oidc-login' ),
+					'invalid_url',
+					__( 'Invalid discovery URL format.', 'secure-oidc-login' ),
 					array( 'status' => 400 )
 				);
 			}
+
+			return new WP_Error(
+				'https_required',
+				__( 'Discovery URL must use HTTPS. Set SECURE_OIDC_ALLOW_INSECURE_DISCOVERY=true to allow HTTP for testing.', 'secure-oidc-login' ),
+				array( 'status' => 400 )
+			);
 		}
 
 		// Check for obviously blocked hosts with clear messages

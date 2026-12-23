@@ -787,6 +787,120 @@ class OIDCAdminTest extends OIDCTestCase
         $this->assertSame('https://idp.example.com/token', $result['token_endpoint']);
     }
 
+    private const PROVIDER_URLS = [
+        'authorization_endpoint', 'token_endpoint', 'userinfo_endpoint',
+        'end_session_endpoint', 'jwks_uri', 'issuer',
+    ];
+
+    /**
+     * @dataProvider endpointPolicyProvider
+     */
+    public function testProviderUrlsRespectTransportPolicy(?string $override, string $url, bool $accepted): void
+    {
+        $stored = array_fill_keys(self::PROVIDER_URLS, 'https://previous.example.com');
+        Functions\when('get_option')->justReturn($stored);
+        $errors = [];
+        Functions\when('add_settings_error')->alias(static function ($setting, $code, $message) use (&$errors) {
+            $errors[$code] = $message;
+        });
+
+        $environment = $this->isolateEndpointEnvironment($override);
+        $_POST['_wpnonce'] = 'valid-nonce';
+        try {
+            $input = array_fill_keys(self::PROVIDER_URLS, $url);
+            $input['token_refresh_buffer'] = '450';
+            $result = $this->admin->sanitize_settings($input);
+
+            $this->assertSame(450, $result['token_refresh_buffer']);
+            $this->assertCount($accepted ? 0 : count(self::PROVIDER_URLS), $errors);
+            foreach (self::PROVIDER_URLS as $field) {
+                $this->assertSame($accepted ? $url : $stored[$field], $result[$field], $field);
+                if (!$accepted) {
+                    $message = $errors[$field . '_invalid_url'];
+                    $this->assertStringContainsString(ucwords(str_replace('_', ' ', $field)), $message);
+                    $this->assertStringContainsString('HTTPS', $message);
+                    $this->assertStringNotContainsString('private.example.com', $message);
+                }
+            }
+        } finally {
+            unset($_POST['_wpnonce']);
+            $this->restoreEndpointEnvironment($environment);
+        }
+    }
+
+    public static function endpointPolicyProvider(): array
+    {
+        $http = 'http://private.example.com';
+        return [
+            'default' => [null, $http, false],
+            'disabled' => ['false', $http, false],
+            'unrecognized' => ['invalid', $http, false],
+            'development' => ['true', $http, true],
+            'other protocol in development' => ['true', 'ftp://private.example.com', false],
+            'uppercase HTTPS' => [null, 'HTTPS://private.example.com', true],
+            'clear previously configured URLs' => [null, '', true],
+        ];
+    }
+
+    /**
+     * @dataProvider endpointNoticeProvider
+     */
+    public function testWarningUsesEffectiveProviderUrls(string $field, string $stored, ?string $env, bool $warn): void
+    {
+        Functions\when('get_option')->justReturn([$field => $stored]);
+        Functions\when('get_transient')->justReturn(false);
+        $environment = $this->isolateEndpointEnvironment(null === $env ? null : 'true');
+        $_GET['page'] = 'secure-oidc-login';
+        try {
+            if (null !== $env) {
+                putenv('SECURE_OIDC_' . strtoupper($field) . '=' . $env);
+            }
+            ob_start();
+            $this->admin->admin_notices();
+            $output = (string) ob_get_clean();
+
+            $this->assertSame($warn, str_contains($output, 'do not use HTTPS'));
+            $this->assertStringNotContainsString('private.example.com', $output);
+            $this->assertStringContainsString('not fully configured', $output);
+        } finally {
+            unset($_GET['page']);
+            $this->restoreEndpointEnvironment($environment);
+        }
+    }
+
+    public static function endpointNoticeProvider(): iterable
+    {
+        $http = 'http://private.example.com';
+        $https = 'HTTPS://private.example.com';
+        foreach (self::PROVIDER_URLS as $field) {
+            yield "stored $field" => [$field, $http, null, true];
+            yield "environment $field with development override" => [$field, $https, $http, true];
+        }
+        yield 'HTTPS overrides stored HTTP' => ['issuer', $http, $https, false];
+        yield 'optional blank' => ['end_session_endpoint', '', null, false];
+    }
+
+    private function isolateEndpointEnvironment(?string $override): array
+    {
+        $environment = [];
+        foreach ([...self::PROVIDER_URLS, 'allow_insecure_discovery'] as $field) {
+            $name = 'SECURE_OIDC_' . strtoupper($field);
+            $environment[$name] = getenv($name);
+            putenv($name);
+        }
+        if (null !== $override) {
+            putenv('SECURE_OIDC_ALLOW_INSECURE_DISCOVERY=' . $override);
+        }
+        return $environment;
+    }
+
+    private function restoreEndpointEnvironment(array $environment): void
+    {
+        foreach ($environment as $name => $value) {
+            putenv(false === $value ? $name : "$name=$value");
+        }
+    }
+
     /**
      * Test render_checkbox_field outputs checkbox input.
      */

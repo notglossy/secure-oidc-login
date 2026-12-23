@@ -129,10 +129,15 @@ Navigate to **Settings > OIDC Auth** in your WordPress admin panel.
 | Token Endpoint | URL for the token endpoint | Yes |
 | Userinfo Endpoint | URL for the userinfo endpoint | No |
 | End Session Endpoint | URL for logout/end session | No |
+| JWKS URI | URL of the IdP's public signing keys | Yes |
 | Issuer | Expected issuer value for token validation | Yes |
 | Scope | OAuth scopes to request (default: `openid email profile`) | No |
 | Max Authentication Age | Maximum seconds since the user last authenticated at the IdP (`max_age` request parameter). When set, the ID token `auth_time` claim is required and verified. 0 disables. | No |
 | Prompt | OIDC `prompt` parameter: provider default, `login` (always re-prompt for credentials), `consent`, or `select_account` | No |
+
+Use HTTPS for the authorization, token, userinfo and end session endpoints, the JWKS URI and the issuer. If you enter an insecure URL manually, the settings page names the field, keeps its previous value and saves other valid changes. Optional URLs may be left blank.
+
+**Upgrading:** Existing HTTP values and HTTP environment overrides trigger an admin warning, not a login block. Replace them with HTTPS at their source. If the issuer changes, follow [Changing Identity Provider](#changing-identity-provider) before saving. For isolated testing only, `SECURE_OIDC_ALLOW_INSECURE_DISCOVERY=true` permits HTTP for discovery and manual configuration. Never use it in production: HTTP can expose credentials or let someone replace signing keys.
 
 #### Login Settings
 
@@ -238,6 +243,7 @@ For enhanced security in production environments, you can override sensitive set
 
 **Discovery:**
 - `SECURE_OIDC_DISCOVERY_URL` - Pre-populates the Discovery URL field
+- `SECURE_OIDC_ALLOW_INSECURE_DISCOVERY` - Permit HTTP for discovery, manually entered endpoints, JWKS URI and issuer for testing only (default: false)
 
 **OIDC Endpoints:**
 - `SECURE_OIDC_AUTHORIZATION_ENDPOINT` - Overrides the Authorization Endpoint

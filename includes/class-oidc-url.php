@@ -1,6 +1,6 @@
 <?php
 /**
- * URL helper for building OIDC endpoint URLs.
+ * URL helper for validating and building OIDC endpoint URLs.
  *
  * @package Secure_OIDC_Login
  */
@@ -13,7 +13,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 /**
- * Builds query URLs for OIDC endpoints that may already contain a query string.
+ * Validates endpoint URLs and builds query URLs for OIDC endpoints.
  *
  * Some providers (e.g. Azure AD B2C) require a policy parameter on their
  * authorization and end-session endpoints, so the configured endpoint can
@@ -23,6 +23,22 @@ if ( ! defined( 'ABSPATH' ) ) {
  * @since 1.4.0
  */
 class OIDC_Url {
+	/**
+	 * Require a valid HTTPS endpoint, allowing HTTP only for explicit testing.
+	 *
+	 * @param string $url The endpoint URL.
+	 * @return bool Whether the URL meets the transport policy.
+	 */
+	public static function is_allowed_endpoint( string $url ): bool {
+		if ( false === filter_var( $url, FILTER_VALIDATE_URL ) ) {
+			return false;
+		}
+
+		return 0 === strncasecmp( $url, 'https://', 8 )
+			|| ( 0 === strncasecmp( $url, 'http://', 7 )
+				&& true === OIDC_Env::get_bool( 'SECURE_OIDC_ALLOW_INSECURE_DISCOVERY' ) );
+	}
+
 	/**
 	 * Append query parameters to a URL that may already contain a query string.
 	 *

@@ -10,6 +10,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Secure OIDC Login now runs only on single-site WordPress. Multisite activation is refused and existing Multisite installations stop handling sign-ins. Confirm another way to sign in before upgrading, then deactivate the plugin on the network or individual sites where it was enabled.
 
+### Security
+- Manual authorization, token, userinfo and end session endpoints, JWKS URI and issuer now require HTTPS. An invalid field retains its previous value without discarding other valid edits.
+
+### Upgrade notes
+- Replace HTTP endpoints and issuer URLs with HTTPS. Existing stored and environment-provided HTTP values trigger an admin warning but do not block login. `SECURE_OIDC_ALLOW_INSECURE_DISCOVERY=true` permits HTTP for testing only.
+
 ## [1.5.0] - 2026-12-23
 
 Security release with four fixes for login matching, native login blocking and token storage, plus a button for resetting identity links. Read the upgrade notes below before updating.

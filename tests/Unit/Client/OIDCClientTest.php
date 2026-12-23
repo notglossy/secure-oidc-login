@@ -2841,6 +2841,28 @@ class OIDCClientTest extends OIDCTestCase
         }
     }
 
+    public function testValidateDiscoveryDocumentRejectsFtpEvenWhenHttpIsAllowed(): void
+    {
+        $name = 'SECURE_OIDC_ALLOW_INSECURE_DISCOVERY';
+        $previous = getenv($name);
+        putenv("$name=true");
+
+        try {
+            $config = $this->getSampleOIDCConfig();
+            $config['jwks_uri'] = 'ftp://idp.example.com/keys';
+
+            $result = OIDC_Client::validate_discovery_document(
+                $config,
+                'https://idp.example.com/.well-known/openid-configuration'
+            );
+
+            $this->assertInstanceOf(WP_Error::class, $result);
+            $this->assertSame('oidc_discovery_insecure_endpoint', $result->get_error_code());
+        } finally {
+            putenv(false === $previous ? $name : "$name=$previous");
+        }
+    }
+
     /**
      * Test validate_discovery_document rejects malformed endpoint URLs.
      */

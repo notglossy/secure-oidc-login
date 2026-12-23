@@ -13,12 +13,44 @@ use OIDC_Url;
 use SecureOIDCLogin\Tests\OIDCTestCase;
 
 /**
- * Tests for the query URL builder helper.
+ * Tests for endpoint validation and query URL construction.
  *
  * @covers OIDC_Url
  */
 class OIDCUrlTest extends OIDCTestCase
 {
+    /**
+     * @dataProvider endpointPolicyCases
+     */
+    public function testEndpointPolicy(string $url, ?string $override, bool $allowed): void
+    {
+        $name = 'SECURE_OIDC_ALLOW_INSECURE_DISCOVERY';
+        $previous = getenv($name);
+        putenv(null === $override ? $name : "$name=$override");
+
+        try {
+            $this->assertSame($allowed, OIDC_Url::is_allowed_endpoint($url));
+        } finally {
+            putenv(false === $previous ? $name : "$name=$previous");
+        }
+    }
+
+    public static function endpointPolicyCases(): array
+    {
+        return [
+            'mixed-case HTTPS' => ['HtTpS://idp.example.com/token?p=test', null, true],
+            'HTTP by default' => ['http://idp.example.com/token', null, false],
+            'HTTP disabled' => ['http://idp.example.com/token', 'false', false],
+            'unrecognized override' => ['http://idp.example.com/token', 'invalid', false],
+            'mixed-case HTTP with boolean opt-in' => ['HtTp://idp.example.com/token', 'yes', true],
+            'FTP with opt-in' => ['ftp://idp.example.com/token', 'true', false],
+            'file with opt-in' => ['file:///tmp/token', 'true', false],
+            'missing host' => ['https:///token', 'true', false],
+            'invalid hostname' => ['https://bad host/token', null, false],
+            'relative URL' => ['//idp.example.com/token', 'true', false],
+        ];
+    }
+
     /**
      * A plain endpoint without a query string gets parameters appended with '?'.
      */

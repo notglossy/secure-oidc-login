@@ -19,6 +19,16 @@ if ( ! defined( 'ABSPATH' ) ) {
  * login behavior, and user mapping options.
  */
 class OIDC_Admin {
+	/** Provider URLs shared by settings validation and migration warnings. */
+	private const URL_FIELDS = array(
+		'authorization_endpoint',
+		'token_endpoint',
+		'userinfo_endpoint',
+		'end_session_endpoint',
+		'jwks_uri',
+		'issuer',
+	);
+
 	/**
 	 * Register WordPress hooks for admin functionality.
 	 */
@@ -816,16 +826,6 @@ class OIDC_Admin {
 			'allowed_email_domains',
 		);
 
-		// URL fields - validate and sanitize as URLs
-		$url_fields = array(
-			'authorization_endpoint',
-			'token_endpoint',
-			'userinfo_endpoint',
-			'end_session_endpoint',
-			'jwks_uri',
-			'issuer',
-		);
-
 		// Boolean checkbox fields
 		$checkbox_fields = array( 'enable_single_logout', 'create_users', 'require_verified_email', 'disable_native_login', 'enable_auto_token_refresh', 'enforce_refresh_token_rotation', 'enforce_acr', 'remember_user', 'enable_backchannel_logout' );
 
@@ -897,8 +897,31 @@ class OIDC_Admin {
 			}
 		}
 
-		foreach ( $url_fields as $field ) {
-			$value = esc_url_raw( $input[ $field ] ?? '' );
+		foreach ( self::URL_FIELDS as $field ) {
+			$env_var = 'SECURE_OIDC_' . strtoupper( $field );
+			if ( false !== getenv( $env_var ) && '' !== getenv( $env_var ) ) {
+				$sanitized[ $field ] = $existing_settings[ $field ] ?? '';
+				continue;
+			}
+
+			$submitted = $input[ $field ] ?? '';
+			$submitted = is_string( $submitted ) ? trim( $submitted ) : null;
+			$value     = esc_url_raw( $submitted ?? '' );
+
+			// A URL stripped by WordPress is not an intentional clear.
+			if ( '' !== $submitted && ! OIDC_Url::is_allowed_endpoint( $value ) ) {
+				add_settings_error(
+					'secure_oidc_login_settings',
+					$field . '_invalid_url',
+					sprintf(
+						/* translators: %s: provider URL field name. */
+						__( '%s was not saved. Enter a valid HTTPS URL.', 'secure-oidc-login' ),
+						ucwords( str_replace( '_', ' ', $field ) )
+					)
+				);
+				$sanitized[ $field ] = $existing_settings[ $field ] ?? '';
+				continue;
+			}
 
 			// Validate length if max length is defined for this field
 			if ( isset( $max_lengths[ $field ] ) && strlen( $value ) > $max_lengths[ $field ] ) {
@@ -1624,6 +1647,19 @@ class OIDC_Admin {
 				</p>
 			</div>
 			<?php
+		}
+
+		// Warn about existing insecure URLs even when HTTP is permitted for development.
+		foreach ( self::URL_FIELDS as $field ) {
+			$endpoint = Secure_OIDC_Login::get_setting( $field, $options );
+			if ( '' !== $endpoint && 0 !== strncasecmp( $endpoint, 'https://', 8 ) ) {
+				?>
+				<div class="notice notice-warning">
+					<p><?php esc_html_e( 'One or more OIDC provider URLs do not use HTTPS. Switch to HTTPS in your settings or environment variables to protect credentials and tokens.', 'secure-oidc-login' ); ?></p>
+				</div>
+				<?php
+				break;
+			}
 		}
 
 		// Check for required settings, including environment variables
