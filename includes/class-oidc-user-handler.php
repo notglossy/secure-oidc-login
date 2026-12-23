@@ -88,11 +88,20 @@ class OIDC_User_Handler {
 			return new WP_Error( 'oidc_error', __( 'Missing subject claim in token.', 'secure-oidc-login' ) );
 		}
 
-		$email = $this->get_claim_value( $claims, 'email_claim', 'email' );
+		$email         = $this->get_claim_value( $claims, 'email_claim', 'email' );
+		$has_allowlist = '' !== trim( $this->get_setting( 'allowed_email_domains' ) );
+
+		// Verify before revealing whether the domain is allowed, even for linked users.
+		if ( $has_allowlist && '' !== $email ) {
+			$verification_error = $this->get_email_verification_error( $claims );
+			if ( null !== $verification_error ) {
+				return $verification_error;
+			}
+		}
 
 		// A configured allowlist also rejects a missing email because its domain
 		// cannot be checked. With no allowlist, linked users may omit email as before.
-		if ( ! $this->is_email_domain_allowed( $email ) ) {
+		if ( $has_allowlist && ! $this->is_email_domain_allowed( $email ) ) {
 			// SECURITY: Log domain filtering rejections for security auditing
 			$domain  = substr( $email, strpos( $email, '@' ) + 1 );
 			$log_msg = sprintf(
@@ -113,16 +122,6 @@ class OIDC_User_Handler {
 			);
 		}
 
-		// A domain allowlist requires verified email even for linked users, before
-		// subject lookup or writes. Without one, linked users may use unverified or
-		// missing email; verification still protects email-based linking and creation.
-		if ( '' !== trim( $this->get_setting( 'allowed_email_domains' ) ) ) {
-			$verification_error = $this->get_email_verification_error( $claims );
-			if ( null !== $verification_error ) {
-				return $verification_error;
-			}
-		}
-
 		// Step 1: Try to find user by their OIDC subject identifier (stored in oidc_subject user meta)
 		// This is the most reliable lookup method as 'sub' is unique and immutable at its issuer
 		$user = OIDC_User_Index::find_user_by_subject( $subject, $issuer );
@@ -135,7 +134,8 @@ class OIDC_User_Handler {
 			return $user;
 		}
 
-		if ( ! empty( $email ) ) {
+		// Without an allowlist, only email-based linking and creation need verification.
+		if ( ! $has_allowlist && ! empty( $email ) ) {
 			$verification_error = $this->get_email_verification_error( $claims );
 			if ( null !== $verification_error ) {
 				return $verification_error;

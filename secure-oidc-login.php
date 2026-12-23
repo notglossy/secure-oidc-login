@@ -420,15 +420,15 @@ class Secure_OIDC_Login {
 	 * Check if emergency bypass is active via URL parameter.
 	 *
 	 * SECURITY: This bypass mechanism allows administrators to regain access
-	 * if OIDC configuration fails. The bypass is controlled by the environment
-	 * variable SECURE_OIDC_ENABLE_EMERGENCY_BYPASS which must be set to 'true'
-	 * to enable the bypass functionality. This is disabled by default.
+	 * if OIDC configuration fails. Set SECURE_OIDC_ENABLE_EMERGENCY_BYPASS
+	 * to 'true', '1', 'yes', or 'on' (case-insensitive) to enable the bypass.
+	 * It is disabled by default.
 	 *
 	 * When enabled, the ?native=1 URL parameter allows native WordPress login.
 	 * Checks both GET and POST parameters to handle the case where the login
 	 * form is submitted (POST) after loading the page with ?native=1 (GET).
 	 *
-	 * @since 0.5.0 Requires SECURE_OIDC_ENABLE_EMERGENCY_BYPASS=true to function.
+	 * @since 0.5.0 Requires explicit opt-in via SECURE_OIDC_ENABLE_EMERGENCY_BYPASS.
 	 *
 	 * @return bool True if emergency bypass is enabled and parameter is present.
 	 */

@@ -117,6 +117,32 @@ class OIDCUserHandlerTest extends OIDCTestCase
         $this->assertStringContainsString('not authorized', $result->get_error_message());
     }
 
+    public function testUnverifiedEmailDoesNotRevealBlockedDomain(): void
+    {
+        Functions\when('get_option')->justReturn([
+            'create_users' => true,
+            'require_verified_email' => true,
+            'allowed_email_domains' => 'example.com',
+        ]);
+        Functions\expect('get_users')->never();
+        Functions\expect('get_user_by')->never();
+        Functions\expect('update_user_meta')->never();
+        Functions\expect('wp_update_user')->never();
+        Functions\expect('wp_insert_user')->never();
+
+        $claims = $this->getSampleClaims();
+        $claims['email'] = 'user@blocked.test';
+        $claims['email_verified'] = false;
+
+        $handler = new OIDC_User_Handler();
+        $result = $handler->get_or_create_user($claims);
+
+        $this->assertInstanceOf(WP_Error::class, $result);
+        $this->assertSame('oidc_error', $result->get_error_code());
+        $this->assertStringContainsString('email address not verified', $result->get_error_message());
+        $this->assertStringNotContainsString('blocked.test', $result->get_error_message());
+    }
+
     /**
      * Linked users must pass the domain policy before subject lookup or writes.
      *

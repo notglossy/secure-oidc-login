@@ -965,7 +965,10 @@ class OIDC_Admin {
 			$env_value = OIDC_Env::get_bool( $env_var );
 
 			if ( null !== $env_value ) {
-				$sanitized[ $field ] = ! empty( $existing_settings[ $field ] );
+				// Leave missing keys absent so their defaults apply when the override is removed.
+				if ( array_key_exists( $field, $existing_settings ) ) {
+					$sanitized[ $field ] = $existing_settings[ $field ];
+				}
 				continue;
 			}
 
@@ -1577,21 +1580,38 @@ class OIDC_Admin {
 	 * @param array<string, mixed> $args Field arguments including 'field', 'default', 'min', 'max', 'description'.
 	 */
 	public function render_number_field( array $args ): void {
-		$options = get_option( 'secure_oidc_login_settings', array() );
-		$field   = $args['field'];
-		$value   = $options[ $field ] ?? $args['default'] ?? '';
-		$min     = $args['min'] ?? '';
-		$max     = $args['max'] ?? '';
+		$field = $args['field'];
+		$min   = $args['min'] ?? '';
+		$max   = $args['max'] ?? '';
+
+		// Only max_age supports an environment override; the refresh buffer is database-only.
+		$env_value = 'max_age' === $field ? Secure_OIDC_Login::get_setting( 'max_age' ) : '';
+		if ( '' !== $env_value ) {
+			$value = max( 0, (int) $env_value );
+		} else {
+			$options = get_option( 'secure_oidc_login_settings', array() );
+			$value   = $options[ $field ] ?? $args['default'] ?? '';
+		}
 
 		printf(
-			'<input type="number" name="secure_oidc_login_settings[%s]" value="%s" class="small-text"%s%s>',
+			'<input type="number" name="secure_oidc_login_settings[%s]" value="%s" class="small-text"%s%s%s>',
 			esc_attr( $field ),
 			esc_attr( (string) $value ),
 			'' !== $min ? ' min="' . esc_attr( (string) $min ) . '"' : '',
-			'' !== $max ? ' max="' . esc_attr( (string) $max ) . '"' : ''
+			'' !== $max ? ' max="' . esc_attr( (string) $max ) . '"' : '',
+			'' !== $env_value ? ' disabled' : ''
 		);
 
-		if ( isset( $args['description'] ) ) {
+		if ( '' !== $env_value ) {
+			printf(
+				'<p class="description" style="color: #2271b1;">%s</p>',
+				sprintf(
+					/* translators: %s: environment variable name */
+					esc_html__( 'This setting is overridden by the %s environment variable.', 'secure-oidc-login' ),
+					'SECURE_OIDC_MAX_AGE'
+				)
+			);
+		} elseif ( isset( $args['description'] ) ) {
 			printf( '<p class="description">%s</p>', esc_html( $args['description'] ) );
 		}
 	}
@@ -1736,9 +1756,7 @@ class OIDC_Admin {
 				</div>
 				<?php
 			} else {
-				// Only show emergency access notice if bypass is actually enabled.
-				$bypass_enabled = getenv( 'SECURE_OIDC_ENABLE_EMERGENCY_BYPASS' );
-				if ( false !== $bypass_enabled && 'true' === strtolower( (string) $bypass_enabled ) ) {
+				if ( true === OIDC_Env::get_bool( 'SECURE_OIDC_ENABLE_EMERGENCY_BYPASS' ) ) {
 					?>
 					<div class="notice notice-info">
 						<p>
