@@ -875,10 +875,7 @@ class OIDC_Client {
 			}
 
 			if ( empty( $matching_keys ) ) {
-				if ( ! $retry || ! $this->acquire_jwks_refresh_slot() ) {
-					return new WP_Error( 'oidc_error', __( 'JWT key ID is not present in the JWKS.', 'secure-oidc-login' ) );
-				}
-				$jwks = $this->get_jwks( true, true );
+				$jwks = $this->refresh_jwks_for_token( $retry, __( 'JWT key ID is not present in the JWKS.', 'secure-oidc-login' ) );
 				if ( is_wp_error( $jwks ) ) {
 					return $jwks;
 				}
@@ -914,18 +911,11 @@ class OIDC_Client {
 			} catch ( \Firebase\JWT\SignatureInvalidException $e ) {
 				// A known key can still have rotated under the same ID. Retry its
 				// signature once with fresh keys, subject to the shared cooldown.
-				if ( $retry && $this->acquire_jwks_refresh_slot() ) {
-					$fresh_jwks = $this->get_jwks( true, true );
-					if ( is_wp_error( $fresh_jwks ) ) {
-						// Preserve jwks_fetch so callers can distinguish an IdP outage
-						// from an invalid signature. The cached JWKS remains untouched.
-						return $fresh_jwks;
-					}
-					$jwks  = $fresh_jwks;
-					$retry = false;
-					continue;
+				$jwks = $this->refresh_jwks_for_token( $retry, __( 'ID token signature verification failed.', 'secure-oidc-login' ) );
+				if ( is_wp_error( $jwks ) ) {
+					return $jwks;
 				}
-				return new WP_Error( 'oidc_error', __( 'ID token signature verification failed.', 'secure-oidc-login' ) );
+				$retry = false;
 
 			} catch ( \Firebase\JWT\ExpiredException $e ) {
 				return new WP_Error( 'oidc_error', __( 'ID token has expired.', 'secure-oidc-login' ) );
@@ -944,6 +934,42 @@ class OIDC_Client {
 	}
 
 	/**
+	 * Keep a failed refresh distinct from a token rejected with fresh keys.
+	 *
+	 * @param bool   $retry         Whether this token can still trigger a refresh.
+	 * @param string $token_message Error message for a confirmed invalid token.
+	 * @return array<string, mixed>|WP_Error Fresh keys or the verification error.
+	 */
+	private function refresh_jwks_for_token( bool $retry, string $token_message ): array|WP_Error {
+		if ( $retry ) {
+			if ( $this->acquire_jwks_refresh_slot() ) {
+				return $this->get_jwks( true, true );
+			}
+
+			// A denied retry cannot resolve a rotation while this IdP is unavailable.
+			$failure_key = 'oidc_jwks_' . md5( $this->get_setting( 'jwks_uri' ) ) . '_failed';
+			if ( '1' === get_transient( $failure_key ) ) {
+				return $this->jwks_fetch_error();
+			}
+		}
+
+		return new WP_Error( 'oidc_error', $token_message );
+	}
+
+	/**
+	 * Record only actual fetch failures; denied retries must not extend the outage.
+	 *
+	 * @param string|null $failure_key URI-specific transient key when HTTP was attempted.
+	 * @return WP_Error Infrastructure error, not a token validation failure.
+	 */
+	private function jwks_fetch_error( ?string $failure_key = null ): WP_Error {
+		if ( null !== $failure_key ) {
+			set_transient( $failure_key, '1', self::JWKS_REFRESH_COOLDOWN );
+		}
+		return new WP_Error( 'jwks_fetch', __( 'Authentication configuration error. Please contact the site administrator.', 'secure-oidc-login' ) );
+	}
+
+	/**
 	 * Atomically claim the site-wide forced-JWKS-refresh slot.
 	 *
 	 * The durable option unique key arbitrates between PHP workers, including
@@ -953,7 +979,8 @@ class OIDC_Client {
 	 */
 	private function acquire_jwks_refresh_slot(): bool {
 		$option_name = 'oidc_jwks_refresh_cooldown';
-		$expires_at  = time() + self::JWKS_REFRESH_COOLDOWN;
+		$now         = time();
+		$expires_at  = $now + self::JWKS_REFRESH_COOLDOWN;
 
 		global $wpdb;
 		$has_wpdb = is_object( $wpdb ) && isset( $wpdb->options ) && is_string( $wpdb->options ) && '' !== $wpdb->options
@@ -963,21 +990,21 @@ class OIDC_Client {
 			return wp_cache_add( $option_name, $expires_at, 'secure_oidc_jwks', self::JWKS_REFRESH_COOLDOWN );
 		}
 
-		$cooldown_until = get_option( $option_name, false );
-		if ( false !== $cooldown_until && (int) $cooldown_until > time() ) {
+		if ( (int) get_option( $option_name, false ) > $now ) {
 			return false;
 		}
 
-		if ( false !== $cooldown_until ) {
-			// Delete only the expired value observed above. A concurrent worker's
-			// fresh row does not satisfy the predicate and cannot be removed.
-			$prepared = $wpdb->prepare(
-				"DELETE FROM {$wpdb->options} WHERE option_name=%s AND CAST(option_value AS UNSIGNED) <= %d",
-				$option_name,
-				time()
-			);
-			// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- prepared above for a duck-typed wpdb.
-			$wpdb->query( $prepared );
+		// A persistent notoptions entry can hide an expired row. Check expiry
+		// in SQL even on a cache miss, without deleting a concurrent claim.
+		$prepared = $wpdb->prepare(
+			"DELETE FROM {$wpdb->options} WHERE option_name=%s AND CAST(option_value AS UNSIGNED) <= %d",
+			$option_name,
+			$now
+		);
+		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- prepared above for a duck-typed wpdb.
+		if ( false === $wpdb->query( $prepared ) ) {
+			error_log( '[Secure OIDC Login] JWKS refresh cooldown DELETE failed; suppressing refresh.' );
+			return false;
 		}
 
 		$prepared = $wpdb->prepare(
@@ -987,20 +1014,19 @@ class OIDC_Client {
 		);
 		// phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- prepared above for a duck-typed wpdb.
 		$inserted = $wpdb->query( $prepared );
-		if ( 1 === $inserted ) {
-			if ( function_exists( 'wp_cache_delete' ) ) {
-				wp_cache_delete( $option_name, 'options' );
-			}
-			wp_cache_add( $option_name, $expires_at, 'secure_oidc_jwks', self::JWKS_REFRESH_COOLDOWN );
-			return true;
+		if ( false === $inserted ) {
+			error_log( '[Secure OIDC Login] JWKS refresh cooldown INSERT failed; suppressing refresh.' );
 		}
-		if ( 0 === $inserted ) {
+		if ( 1 !== $inserted ) {
 			return false;
 		}
 
-		$last_error = isset( $wpdb->last_error ) && is_string( $wpdb->last_error ) ? $wpdb->last_error : '';
-		error_log( sprintf( '[Secure OIDC Login] JWKS refresh cooldown INSERT failed (last_error=%s); suppressing refresh.', $last_error ) );
-		return false;
+		// Direct SQL bypasses WordPress's positive and negative option caches.
+		if ( function_exists( 'wp_cache_delete' ) ) {
+			wp_cache_delete( $option_name, 'options' );
+			wp_cache_delete( 'notoptions', 'options' );
+		}
+		return true;
 	}
 
 	/**
@@ -1053,7 +1079,7 @@ class OIDC_Client {
 		// touching the network so an unknown kid cannot trigger an immediate second
 		// fetch, and repeated cold requests share the same one-fetch bound.
 		if ( ! $refresh_slot_claimed && ! $this->acquire_jwks_refresh_slot() ) {
-			return new WP_Error( 'jwks_fetch', __( 'Authentication configuration error. Please contact the site administrator.', 'secure-oidc-login' ) );
+			return $this->jwks_fetch_error();
 		}
 
 		// SECURITY: Use wp_safe_remote_get() to prevent SSRF attacks
@@ -1067,19 +1093,14 @@ class OIDC_Client {
 
 		if ( is_wp_error( $response ) ) {
 			error_log( sprintf( 'OIDC Error [jwks_fetch]: Failed to fetch JWKS: %s', $response->get_error_message() ) );
-			// Distinct error code so callers can distinguish infrastructure failures
-			// from invalid tokens (e.g. back-channel logout rate limiting).
-			return new WP_Error( 'jwks_fetch', __( 'Authentication configuration error. Please contact the site administrator.', 'secure-oidc-login' ) );
+			return $this->jwks_fetch_error( $cache_key . '_failed' );
 		}
 
 		$status_code = (int) wp_remote_retrieve_response_code( $response );
 
-		// If the sever returns anthing other than OK, retun an error.
 		if ( 200 !== $status_code ) {
 			error_log( sprintf( 'OIDC Error [jwks_fetch]: Failed to fetch JWKS. HTTP status: %d', $status_code ) );
-			// Distinct error code so callers can distinguish infrastructure failures
-			// from invalid tokens (e.g. back-channel logout rate limiting).
-			return new WP_Error( 'jwks_fetch', __( 'Authentication configuration error. Please contact the site administrator.', 'secure-oidc-login' ) );
+			return $this->jwks_fetch_error( $cache_key . '_failed' );
 		}
 
 		$body = wp_remote_retrieve_body( $response );
@@ -1088,7 +1109,7 @@ class OIDC_Client {
 		// Ensure the JWKS response is valid and contains a "keys" array per RFC 7517 Section 5.
 		if ( ! $jwks || ! isset( $jwks['keys'] ) || ! is_array( $jwks['keys'] ) ) {
 			error_log( 'OIDC Error [jwks_fetch]: Invalid JWKS response.' );
-			return new WP_Error( 'jwks_fetch', __( 'Authentication configuration error. Please contact the site administrator.', 'secure-oidc-login' ) );
+			return $this->jwks_fetch_error( $cache_key . '_failed' );
 		}
 
 		// Cache the JWKS with integrity protection
@@ -1102,6 +1123,7 @@ class OIDC_Client {
 			error_log( '[Secure OIDC Login] Failed to cache JWKS - this may indicate database issues or object cache problems. Authentication will continue but performance may be impacted.' );
 		}
 
+		delete_transient( $cache_key . '_failed' );
 		return $jwks;
 	}
 

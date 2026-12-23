@@ -160,9 +160,13 @@ The endpoint validates the signed logout token per OIDC Back-Channel Logout 1.0 
 
 ### JWKS Caching and Key Rotation
 
-Signing keys are normally cached for 15 minutes. If signature validation fails, the plugin retries once with freshly fetched JWKS keys even when the cached key set is still warm, allowing normal IdP key rotation without waiting for the cache to expire.
+ID tokens and back-channel logout tokens must include a nonempty string `kid` (key ID) in the JWT header. It must match the `kid` of the signing key in the IdP's JWKS, even if the IdP publishes only one key.
 
-Forced key-rotation fetches for the same JWKS URI share a **60-second cooldown across requests**. This prevents concurrent requests with invalid or unfamiliar signatures from overwhelming the IdP; during the cooldown, validation continues to use the cached keys.
+**Before upgrading**, confirm that your IdP includes a matching `kid` in both token types you use. If it does not, configure the IdP to include it or contact your provider before upgrading. Verify another way to sign in as an administrator, since the plugin rejects tokens without a matching `kid`.
+
+Signing keys are normally cached for 15 minutes. If the cached keys do not include the token's `kid` or signature verification fails, the plugin fetches fresh keys and retries verification once when the cooldown allows.
+
+Each JWKS fetch starts a **site-wide 60-second cooldown**, even when the cache is empty or the fetch fails. During the cooldown, the plugin can still verify tokens with cached keys but cannot fetch new keys.
 
 ### Login Hints
 

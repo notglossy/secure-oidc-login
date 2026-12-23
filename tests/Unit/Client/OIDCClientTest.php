@@ -2092,17 +2092,96 @@ class OIDCClientTest extends OIDCTestCase
      */
     public function testDecodeAndVerifyJwtPropagatesJwksError(): void
     {
-        // Make get_jwks return an error
-        Functions\when('get_transient')->justReturn(false);
-        Functions\when('wp_safe_remote_get')->justReturn(new WP_Error('http_error', 'Connection failed'));
-        Functions\when('is_wp_error')->alias(fn($thing) => $thing instanceof WP_Error);
+        $requests = [];
+        Functions\when('wp_safe_remote_get')->alias(function ($url) use (&$requests) {
+            $requests[] = $url;
+            return new WP_Error('http_error', 'Connection failed');
+        });
 
-        $reflection = new \ReflectionMethod(OIDC_Client::class, 'decode_and_verify_jwt');
-        $reflection->setAccessible(true);
+        $header = $this->base64UrlEncode(json_encode(['alg' => 'RS256', 'kid' => 'test-key']));
+        $result = $this->client->validate_id_token("$header.e30.c2ln");
 
-        $result = $reflection->invoke($this->client, 'header.payload.signature');
+        $this->assertSame(['https://idp.example.com/.well-known/jwks.json'], $requests);
+        $this->assertInstanceOf(WP_Error::class, $result);
+        $this->assertSame('jwks_fetch', $result->get_error_code());
+    }
+
+    public function testMalformedJwtHeaderIsRejectedBeforeJwksLookup(): void
+    {
+        Functions\when('get_transient')->alias(fn() => $this->fail('Unexpected JWKS cache lookup'));
+        Functions\when('wp_safe_remote_get')->alias(fn() => $this->fail('Unexpected JWKS fetch'));
+
+        $header = $this->base64UrlEncode('{"kid":');
+        $result = $this->client->validate_id_token("$header.e30.c2ln");
 
         $this->assertInstanceOf(WP_Error::class, $result);
+        $this->assertSame('oidc_error', $result->get_error_code());
+        $this->assertSame('Invalid JWT header.', $result->get_error_message());
+    }
+
+    public function testSignedTokensOutsideValidityWindowDoNotRefreshJwks(): void
+    {
+        $key = $this->makeRsaSigningKey('time-key');
+        $this->warmJwksCache(['keys' => [$key['jwk']]]);
+        Functions\when('wp_safe_remote_get')->alias(fn() => $this->fail('Unexpected JWKS refresh'));
+
+        $previousTimestamp = \Firebase\JWT\JWT::$timestamp;
+        $now = 1700000000;
+        \Firebase\JWT\JWT::$timestamp = $now;
+        try {
+            $claims = ['sub' => 'test', 'iat' => $now - 7200, 'exp' => $now - 3600];
+            $token = $this->signRs256Token($claims, $key['private_key'], 'time-key');
+            $expired = $this->client->validate_id_token($token);
+
+            $this->assertInstanceOf(WP_Error::class, $expired);
+            $this->assertSame('oidc_error', $expired->get_error_code());
+            $this->assertSame('ID token has expired.', $expired->get_error_message());
+
+            $claims = ['sub' => 'test', 'iat' => $now, 'nbf' => $now + 3600, 'exp' => $now + 7200];
+            $token = $this->signRs256Token($claims, $key['private_key'], 'time-key');
+            $premature = $this->client->validate_id_token($token);
+
+            $this->assertInstanceOf(WP_Error::class, $premature);
+            $this->assertSame('oidc_error', $premature->get_error_code());
+            $this->assertSame('ID token not yet valid.', $premature->get_error_message());
+        } finally {
+            \Firebase\JWT\JWT::$timestamp = $previousTimestamp;
+        }
+    }
+
+    public function testBadSignatureIsRejectedAfterOneSuccessfulJwksRefresh(): void
+    {
+        $published = $this->makeRsaSigningKey('shared-key');
+        $signer = $this->makeRsaSigningKey('shared-key');
+        $jwks = ['keys' => [$published['jwk']]];
+        $this->warmJwksCache($jwks);
+
+        $requests = 0;
+        Functions\when('wp_safe_remote_get')->alias(function () use (&$requests, $jwks) {
+            $this->assertSame(1, ++$requests, 'Signature failure triggered multiple JWKS refreshes');
+            return ['body' => json_encode($jwks), 'response' => ['code' => 200]];
+        });
+
+        $token = $this->signRs256Token($this->realJwtLoginClaims(), $signer['private_key'], 'shared-key');
+        $result = $this->client->validate_id_token($token);
+
+        $this->assertSame(1, $requests);
+        $this->assertInstanceOf(WP_Error::class, $result);
+        $this->assertSame('oidc_error', $result->get_error_code());
+        $this->assertSame('ID token signature verification failed.', $result->get_error_message());
+    }
+
+    public function testUnusableMatchingJwkReturnsGenericDecodeError(): void
+    {
+        $this->warmJwksCache(['keys' => [['kid' => 'test-key', 'kty' => 'unknown']]]);
+        Functions\when('wp_safe_remote_get')->alias(fn() => $this->fail('Unexpected JWKS refresh'));
+
+        $header = $this->base64UrlEncode(json_encode(['alg' => 'RS256', 'kid' => 'test-key']));
+        $result = $this->client->validate_id_token("$header.e30.c2ln");
+
+        $this->assertInstanceOf(WP_Error::class, $result);
+        $this->assertSame('oidc_error', $result->get_error_code());
+        $this->assertSame('Invalid authentication token. Please try again.', $result->get_error_message());
     }
 
     /**
@@ -2463,6 +2542,125 @@ class OIDCClientTest extends OIDCTestCase
     }
 
     /**
+     * A persistent negative cache entry must not prevent renewal after expiry.
+     */
+    public function testRefreshReclaimsExpiredRowDespitePersistentOptionMiss(): void
+    {
+        global $wpdb;
+        $previous = $wpdb;
+        $wpdb = new class extends \wpdb {
+            public array $rows = [];
+            public int $inserts = 0;
+
+            public function query($query)
+            {
+                [$name, $value] = $this->last_args;
+                if (str_starts_with($query, 'DELETE')) {
+                    if (!isset($this->rows[$name]) || (int) $this->rows[$name] > $value) {
+                        return 0;
+                    }
+                    unset($this->rows[$name]);
+                    return 1;
+                }
+                if (str_starts_with($query, 'INSERT IGNORE')) {
+                    ++$this->inserts;
+                    if (isset($this->rows[$name])) {
+                        return 0;
+                    }
+                    $this->rows[$name] = $value;
+                    return 1;
+                }
+                return false;
+            }
+        };
+
+        $option = 'oidc_jwks_refresh_cooldown';
+        $cache = ['notoptions' => [$option => true]];
+        Functions\when('get_option')->alias(static function ($name, $default = false) use (&$cache, $wpdb) {
+            if (isset($cache['notoptions'][$name])) {
+                return $default;
+            }
+            return $cache[$name] ?? $wpdb->rows[$name] ?? $default;
+        });
+        Functions\when('wp_cache_delete')->alias(static function ($key, $group) use (&$cache) {
+            if ('options' === $group) {
+                unset($cache[$key]);
+            }
+            return true;
+        });
+
+        $key = $this->makeRsaSigningKey('new-key');
+        $token = $this->signRs256Token($this->realJwtLoginClaims(), $key['private_key'], 'new-key');
+        $requests = 0;
+        Functions\when('wp_safe_remote_get')->alias(static function () use (&$requests, $key) {
+            ++$requests;
+            return ['body' => json_encode(['keys' => [$key['jwk']]]), 'response' => ['code' => 200]];
+        });
+
+        try {
+            $this->assertIsArray($this->client->validate_id_token($token));
+            $this->assertSame($wpdb->rows[$option], get_option($option));
+            $this->assertInstanceOf(WP_Error::class, $this->client->validate_id_token($token));
+            $this->assertSame(1, $wpdb->inserts);
+
+            // A concurrent reader repopulates notoptions while the row is active.
+            $cache['notoptions'][$option] = true;
+            $this->assertInstanceOf(WP_Error::class, $this->client->validate_id_token($token));
+            $this->assertSame(1, $requests);
+
+            $wpdb->rows[$option] = (string) (time() - 1);
+            $this->assertIsArray($this->client->validate_id_token($token));
+            $this->assertSame(2, $requests);
+            $this->assertGreaterThan(time(), (int) get_option($option));
+        } finally {
+            $wpdb = $previous;
+        }
+    }
+
+    /**
+     * @dataProvider failedRefreshClaimQueries
+     */
+    public function testRefreshClaimDatabaseFailureSuppressesHttp(string $failedQuery): void
+    {
+        global $wpdb;
+        $previous = $wpdb;
+        $wpdb = new class($failedQuery) extends \wpdb {
+            public function __construct(private string $failedQuery)
+            {
+            }
+
+            public function query($query)
+            {
+                if (str_starts_with($query, $this->failedQuery)) {
+                    return false;
+                }
+                return str_starts_with($query, 'DELETE') ? 0 : 1;
+            }
+        };
+        Functions\when('get_option')->justReturn(false);
+        $requests = 0;
+        Functions\when('wp_safe_remote_get')->alias(static function () use (&$requests) {
+            ++$requests;
+            return new WP_Error('http_error', 'Unexpected request');
+        });
+        try {
+            $key = $this->makeRsaSigningKey('new-key');
+            $token = $this->signRs256Token($this->realJwtLoginClaims(), $key['private_key'], 'new-key');
+            $result = $this->client->validate_id_token($token);
+            $this->assertInstanceOf(WP_Error::class, $result);
+            $this->assertSame('jwks_fetch', $result->get_error_code());
+            $this->assertSame(0, $requests);
+        } finally {
+            $wpdb = $previous;
+        }
+    }
+
+    public static function failedRefreshClaimQueries(): array
+    {
+        return [['DELETE'], ['INSERT IGNORE']];
+    }
+
+    /**
      * Missing key IDs are rejected before cache or network access.
      */
     public function testMissingKidIsRejectedWithoutRefresh(): void
@@ -2485,12 +2683,30 @@ class OIDCClientTest extends OIDCTestCase
     /**
      * The atomic durable cooldown bounds junk logout-style key probes even when
      * every refresh fails, while valid cached keys continue to authenticate.
+     *
+     * @dataProvider jwksRefreshFailures
      */
-    public function testFailedRefreshesAreRateLimitedAndCachedKeysStillWork(): void
+    public function testFailedRefreshesAreRateLimitedAndCachedKeysStillWork(?array $failure): void
     {
         $cached = $this->makeRsaSigningKey('cached-key');
         $junk = $this->makeRsaSigningKey('junk-key');
-        $this->warmJwksCache(['keys' => [$cached['jwk']]]);
+        $uri = 'https://idp.example.com/.well-known/jwks.json';
+        $jwks = ['keys' => [$cached['jwk']]];
+        $hmac = new \ReflectionMethod(OIDC_Client::class, 'generate_jwks_hmac');
+        $transients = [
+            'oidc_jwks_' . md5($uri) => ['jwks' => $jwks, 'hmac' => $hmac->invoke($this->client, $jwks)],
+        ];
+        Functions\when('get_transient')->alias(function ($key) use (&$transients) {
+            return $transients[$key] ?? false;
+        });
+        Functions\when('set_transient')->alias(function ($key, $value, $ttl) use (&$transients) {
+            $transients[$key] = $value;
+            return true;
+        });
+        Functions\when('delete_transient')->alias(function ($key) use (&$transients) {
+            unset($transients[$key]);
+            return true;
+        });
 
         $storedOptions = [];
         global $wpdb;
@@ -2516,17 +2732,18 @@ class OIDCClientTest extends OIDCTestCase
                 return 1;
             }
         };
-        Functions\when('get_option')->alias(function ($name, $default = false) use (&$storedOptions) {
+        Functions\when('get_option')->alias(function ($name, $default = false) use (&$storedOptions, $uri) {
             if ('secure_oidc_login_settings' === $name) {
-                return ['client_id' => 'test-client-id', 'issuer' => 'https://idp.example.com'];
+                return ['client_id' => 'test-client-id', 'issuer' => 'https://idp.example.com', 'jwks_uri' => $uri];
             }
             return $storedOptions[$name] ?? $default;
         });
 
         $requests = 0;
-        Functions\when('wp_safe_remote_get')->alias(function () use (&$requests) {
+        $response = $failure ?? new WP_Error('http_error', 'Request timed out');
+        Functions\when('wp_safe_remote_get')->alias(function () use (&$requests, &$response) {
             ++$requests;
-            return new WP_Error('http_error', 'IdP unavailable');
+            return $response;
         });
 
         $junkToken = $this->signRs256Token($this->realJwtLoginClaims(), $junk['private_key'], 'junk-key');
@@ -2537,6 +2754,17 @@ class OIDCClientTest extends OIDCTestCase
         $this->assertSame('jwks_fetch', $first->get_error_code());
         $this->assertInstanceOf(WP_Error::class, $second);
         $this->assertInstanceOf(WP_Error::class, $third);
+        $this->assertSame('jwks_fetch', $second->get_error_code());
+        $this->assertSame('jwks_fetch', $third->get_error_code());
+
+        $claims = $this->getSampleLogoutTokenClaims();
+        $unknown = $this->signRs256Token($claims, $junk['private_key'], 'new-key');
+        $sameKid = $this->signRs256Token($claims, $junk['private_key'], 'cached-key');
+        foreach ([$unknown, $sameKid, $unknown, $sameKid] as $token) {
+            $result = (new OIDC_Client())->validate_logout_token($token);
+            $this->assertInstanceOf(WP_Error::class, $result);
+            $this->assertSame('jwks_fetch', $result->get_error_code());
+        }
         $this->assertSame(1, $requests, 'The first failed fetch must start the cooldown');
         $this->assertSame(1, $wpdb->inserts, 'The durable unique key must be the only refresh lock');
         $this->assertGreaterThan(time() + 55, (int) $storedOptions['oidc_jwks_refresh_cooldown']);
@@ -2544,8 +2772,29 @@ class OIDCClientTest extends OIDCTestCase
 
         $validToken = $this->signRs256Token($this->realJwtLoginClaims(), $cached['private_key'], 'cached-key');
         $this->assertIsArray($this->client->validate_id_token($validToken));
+        $validLogout = $this->signRs256Token($this->getSampleLogoutTokenClaims(['jti' => 'cached-logout']), $cached['private_key'], 'cached-key');
+        $this->assertIsArray((new OIDC_Client())->validate_logout_token($validLogout));
         $this->assertSame(1, $requests, 'Known cached keys must not refresh during the cooldown');
+
+        // Reopen the slot before the failure transient expires, as after a slow response.
+        unset($storedOptions['oidc_jwks_refresh_cooldown']);
+        $response = ['body' => json_encode($jwks), 'response' => ['code' => 200]];
+        foreach ([$sameKid, $unknown, $sameKid] as $token) {
+            $result = (new OIDC_Client())->validate_logout_token($token);
+            $this->assertInstanceOf(WP_Error::class, $result);
+            $this->assertSame('oidc_error', $result->get_error_code());
+        }
+        $this->assertSame(2, $requests, 'Recovery should require just one successful refresh');
         $GLOBALS['wpdb'] = null;
+    }
+
+    public static function jwksRefreshFailures(): array
+    {
+        return [
+            'transport timeout' => [null],
+            'unavailable' => [['response' => ['code' => 503], 'body' => '{"keys":[]}']],
+            'invalid body' => [['response' => ['code' => 200], 'body' => '{"keys":false}']],
+        ];
     }
 
     /**

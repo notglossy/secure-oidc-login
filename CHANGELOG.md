@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - Secure OIDC Login now runs only on single-site WordPress. Multisite activation is refused and existing Multisite installations stop handling sign-ins. Confirm another way to sign in before upgrading, then deactivate the plugin on the network or individual sites where it was enabled.
+- ID tokens and back-channel logout tokens now require a nonempty string `kid` in the JWT header that matches the signing key's `kid` in the provider's JWKS.
 
 ### Security
 - Direct discovery requests, manually entered authorization, token, userinfo and end session endpoints, the JWKS URI and the issuer now require HTTPS. If a provider URL or client credential fails validation, the plugin keeps the previous provider URLs, credentials and discovery metadata together and saves unrelated valid settings.
@@ -16,9 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Environment overrides now take effect at runtime for every displayed setting except Default Role and Refresh Buffer, including Disable Native Login and Require Verified Email. Overridden non-credential database settings remain preserved on save; environment-controlled client credentials are cleared from storage.
 
 ### Fixed
-- Signature failures now force a JWKS refresh even when the cache is warm, with forced key-rotation fetches for the same URI sharing a 60-second cooldown across requests to prevent fetch storms.
+- An unknown `kid` or invalid signature now triggers one verification retry with fresh keys when the cooldown allows. All JWKS fetches share a site-wide 60-second cooldown, including requests with an empty cache and failed fetches. Cached keys remain usable during the cooldown.
 
 ### Upgrade notes
+- Before upgrading, check that your provider includes a matching `kid` in ID tokens and, if enabled, back-channel logout tokens. If it is missing, configure the provider to include it or contact your provider before upgrading. Verify another way to sign in as an administrator. See [JWKS Caching and Key Rotation](README.md#jwks-caching-and-key-rotation).
 - Before changing the issuer, even from HTTP to HTTPS, verify another way to sign in as an administrator. Follow [Changing Identity Provider](README.md#changing-identity-provider) to reset identity links **before** saving the new issuer or activating a changed `SECURE_OIDC_ISSUER`. The override takes effect immediately, without a settings save.
 - Replace HTTP endpoints and issuer URLs with HTTPS. Existing stored and environment-provided HTTP values trigger an admin warning but do not block login. `SECURE_OIDC_ALLOW_INSECURE_DISCOVERY=true` permits HTTP for discovery (including direct requests) and manual configuration only for isolated testing.
 
