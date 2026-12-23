@@ -1314,6 +1314,9 @@ class OIDC_Client {
 	 */
 	public function discover( string $issuer_url ): array|WP_Error {
 		$discovery_url = rtrim( $issuer_url, '/' ) . '/.well-known/openid-configuration';
+		if ( ! OIDC_Url::is_allowed_endpoint( $discovery_url ) ) {
+			return self::discovery_url_error( $discovery_url );
+		}
 
 		// SECURITY: Use wp_safe_remote_get() to prevent SSRF attacks
 		// This validates the discovery_url and blocks private IPs, non-standard ports, etc.
@@ -1366,6 +1369,26 @@ class OIDC_Client {
 	}
 
 	/**
+	 * Explain why a discovery URL failed the transport policy.
+	 *
+	 * @param string $url The rejected discovery URL.
+	 * @return WP_Error Discovery URL error.
+	 */
+	private static function discovery_url_error( string $url ): WP_Error {
+		if ( 'http' === OIDC_Url::endpoint_scheme( $url ) ) {
+			return new WP_Error(
+				'oidc_discovery_insecure_endpoint',
+				__( 'Discovery URL must use HTTPS. Set SECURE_OIDC_ALLOW_INSECURE_DISCOVERY=true to allow HTTP for testing.', 'secure-oidc-login' )
+			);
+		}
+
+		return new WP_Error(
+			'oidc_discovery_invalid_endpoint',
+			__( 'Invalid discovery URL. Use a valid HTTPS URL.', 'secure-oidc-login' )
+		);
+	}
+
+	/**
 	 * Validate an OpenID Provider Configuration document against the URL it was fetched from.
 	 *
 	 * SECURITY: Per OIDC Discovery 1.0 Section 4.3, the issuer in the document MUST be
@@ -1389,6 +1412,14 @@ class OIDC_Client {
 			);
 		}
 
+		if ( ! OIDC_Url::is_allowed_endpoint( $discovery_url ) ) {
+			return self::discovery_url_error( $discovery_url );
+		}
+
+		if ( ! OIDC_Url::is_allowed_endpoint( $issuer ) ) {
+			return self::discovery_endpoint_error( 'issuer', $issuer );
+		}
+
 		// Strip query string and fragment before comparing — some providers (e.g. Azure AD B2C)
 		// require query parameters on the discovery URL that are not part of the issuer.
 		// strcspn()+substr() is used instead of strtok() to avoid resetting PHP's
@@ -1408,12 +1439,6 @@ class OIDC_Client {
 			);
 		}
 
-		// Require HTTPS on all advertised endpoints (matches the HTTPS requirement
-		// already enforced for the discovery URL itself). Unrecognized values for the
-		// override variable are treated as disabled (fail-closed) with a logged warning.
-		$allow_insecure = OIDC_Env::get_bool( 'SECURE_OIDC_ALLOW_INSECURE_DISCOVERY' );
-		$require_https  = true !== $allow_insecure;
-
 		$endpoint_keys = array(
 			'authorization_endpoint',
 			'token_endpoint',
@@ -1428,32 +1453,42 @@ class OIDC_Client {
 			}
 
 			$endpoint = $config[ $key ];
-
-			if ( ! is_string( $endpoint ) || false === filter_var( $endpoint, FILTER_VALIDATE_URL ) ) {
-				return new WP_Error(
-					'oidc_discovery_invalid_endpoint',
-					sprintf(
-						/* translators: %s: discovery document field name */
-						__( 'Discovery document contains an invalid %s URL.', 'secure-oidc-login' ),
-						$key
-					)
-				);
+			if ( is_string( $endpoint ) && OIDC_Url::is_allowed_endpoint( $endpoint ) ) {
+				continue;
 			}
 
-			$parsed = wp_parse_url( $endpoint );
-			$scheme = is_array( $parsed ) && isset( $parsed['scheme'] ) ? strtolower( (string) $parsed['scheme'] ) : '';
-			if ( $require_https && 'https' !== $scheme ) {
-				return new WP_Error(
-					'oidc_discovery_insecure_endpoint',
-					sprintf(
-						/* translators: %s: discovery document field name */
-						__( 'Discovery document %s must use HTTPS. Set SECURE_OIDC_ALLOW_INSECURE_DISCOVERY=true to allow HTTP for testing.', 'secure-oidc-login' ),
-						$key
-					)
-				);
-			}
+			return self::discovery_endpoint_error( $key, $endpoint );
 		}
 
 		return true;
+	}
+
+	/**
+	 * Explain why a discovery document field failed the transport policy.
+	 *
+	 * @param string $key      Discovery field name.
+	 * @param mixed  $endpoint The rejected field value.
+	 * @return WP_Error Discovery endpoint error.
+	 */
+	private static function discovery_endpoint_error( string $key, mixed $endpoint ): WP_Error {
+		if ( is_string( $endpoint ) && 'http' === OIDC_Url::endpoint_scheme( $endpoint ) ) {
+			return new WP_Error(
+				'oidc_discovery_insecure_endpoint',
+				sprintf(
+					/* translators: %s: discovery document field name */
+					__( 'Discovery document %s must use HTTPS. Set SECURE_OIDC_ALLOW_INSECURE_DISCOVERY=true to allow HTTP for testing.', 'secure-oidc-login' ),
+					$key
+				)
+			);
+		}
+
+		return new WP_Error(
+			'oidc_discovery_invalid_endpoint',
+			sprintf(
+				/* translators: %s: discovery document field name */
+				__( 'Discovery document contains an invalid %s URL.', 'secure-oidc-login' ),
+				$key
+			)
+		);
 	}
 }

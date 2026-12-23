@@ -7,6 +7,15 @@
 
 declare(strict_types=1);
 
+// Start the plugin and any child processes without the host's OIDC configuration.
+foreach (array_keys(getenv()) as $name) {
+    if (str_starts_with((string) $name, 'SECURE_OIDC_')) {
+        putenv($name);
+        unset($_ENV[$name], $_SERVER[$name]);
+    }
+}
+unset($name);
+
 // Load Composer autoloader
 $autoloader = dirname(__DIR__) . '/vendor/autoload.php';
 if (!file_exists($autoloader)) {
@@ -22,21 +31,6 @@ require_once dirname(__DIR__) . '/vendor/antecedent/patchwork/Patchwork.php';
 if (!defined('ABSPATH')) {
     define('ABSPATH', '/var/www/html/');
 }
-
-if (!defined('SECURE_OIDC_LOGIN_VERSION')) {
-    define('SECURE_OIDC_LOGIN_VERSION', '0.6.0');
-}
-
-if (!defined('SECURE_OIDC_LOGIN_PLUGIN_DIR')) {
-    define('SECURE_OIDC_LOGIN_PLUGIN_DIR', dirname(__DIR__) . '/');
-}
-
-if (!defined('SECURE_OIDC_LOGIN_PLUGIN_URL')) {
-    define('SECURE_OIDC_LOGIN_PLUGIN_URL', 'https://example.com/wp-content/plugins/secure-oidc-login/');
-}
-
-// The isolated suite loads the refresh class without the plugin entry point.
-define('SECURE_OIDC_REFRESH_LOCK_PREFIX', 'oidc_refresh_lock_');
 
 // Define WordPress authentication constants for crypto tests
 if (!defined('SECURE_AUTH_KEY')) {
@@ -88,7 +82,22 @@ require_once __DIR__ . '/stubs/class-wp-rest-request.php';
 require_once __DIR__ . '/stubs/class-wp-rest-response.php';
 require_once __DIR__ . '/stubs/class-wp-rest-server.php';
 require_once __DIR__ . '/stubs/class-wp-session-tokens.php';
-require_once __DIR__ . '/stubs/class-secure-oidc-login.php';
+
+// Boot the production plugin with WordPress path, option, and hook functions
+// stubbed. This also supports the plugin's unconditional singleton bootstrap.
+\Brain\Monkey\setUp();
+\Brain\Monkey\Functions\stubs([
+    'is_multisite' => static fn() => false,
+    'plugin_dir_path' => static fn($file) => dirname(__DIR__) . '/',
+    'plugin_dir_url' => static fn($file) => 'https://example.com/wp-content/plugins/secure-oidc-login/',
+    'get_option' => static fn($option, $default = false) => $default,
+    'add_action' => static fn() => null,
+    'add_filter' => static fn() => null,
+    'register_activation_hook' => static fn() => null,
+    'register_deactivation_hook' => static fn() => null,
+]);
+require_once dirname(__DIR__) . '/secure-oidc-login.php';
+\Brain\Monkey\tearDown();
 
 // Load plugin class files
 require_once dirname(__DIR__) . '/includes/class-oidc-url.php';

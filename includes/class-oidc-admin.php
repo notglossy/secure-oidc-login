@@ -19,6 +19,16 @@ if ( ! defined( 'ABSPATH' ) ) {
  * login behavior, and user mapping options.
  */
 class OIDC_Admin {
+	/** Provider URLs shared by settings validation and migration warnings. */
+	private const URL_FIELDS = array(
+		'authorization_endpoint',
+		'token_endpoint',
+		'userinfo_endpoint',
+		'end_session_endpoint',
+		'jwks_uri',
+		'issuer',
+	);
+
 	/**
 	 * Register WordPress hooks for admin functionality.
 	 */
@@ -816,16 +826,6 @@ class OIDC_Admin {
 			'allowed_email_domains',
 		);
 
-		// URL fields - validate and sanitize as URLs
-		$url_fields = array(
-			'authorization_endpoint',
-			'token_endpoint',
-			'userinfo_endpoint',
-			'end_session_endpoint',
-			'jwks_uri',
-			'issuer',
-		);
-
 		// Boolean checkbox fields
 		$checkbox_fields = array( 'enable_single_logout', 'create_users', 'require_verified_email', 'disable_native_login', 'enable_auto_token_refresh', 'enforce_refresh_token_rotation', 'enforce_acr', 'remember_user', 'enable_backchannel_logout' );
 
@@ -845,18 +845,23 @@ class OIDC_Admin {
 
 		// Credential fields that require special security handling
 		$credential_fields = array( 'client_id', 'client_secret' );
+		$provider_rejected = false;
+		$provider_notice   = __( 'Changes to provider URLs, client credentials, token authentication method and discovery metadata were not saved.', 'secure-oidc-login' );
 
 		foreach ( $text_fields as $field ) {
 			$value = sanitize_text_field( $input[ $field ] ?? '' );
 
 			// SECURITY: Block saving credentials unless unsafe mode is explicitly enabled
 			// or the field is being set via environment variable
-			if ( in_array( $field, $credential_fields, true ) ) {
+			$is_credential = in_array( $field, $credential_fields, true );
+			if ( $is_credential ) {
 				$env_var           = 'SECURE_OIDC_' . strtoupper( $field );
 				$is_env_overridden = false !== getenv( $env_var ) && '' !== getenv( $env_var );
 
 				// If env var is set, don't allow database storage (ignore input)
 				if ( $is_env_overridden ) {
+					// Never restore a database credential during a provider rollback.
+					unset( $existing_settings[ $field ] );
 					$sanitized[ $field ] = '';
 					continue;
 				}
@@ -880,6 +885,9 @@ class OIDC_Admin {
 
 			// Validate length if max length is defined for this field
 			if ( isset( $max_lengths[ $field ] ) && strlen( $value ) > $max_lengths[ $field ] ) {
+				if ( $is_credential ) {
+					$provider_rejected = true;
+				}
 				add_settings_error(
 					'secure_oidc_login_settings',
 					$field . '_too_long',
@@ -888,7 +896,7 @@ class OIDC_Admin {
 						__( '%1$s exceeds maximum length of %2$d characters.', 'secure-oidc-login' ),
 						ucwords( str_replace( '_', ' ', $field ) ),
 						$max_lengths[ $field ]
-					)
+					) . ( $is_credential ? ' ' . $provider_notice : '' )
 				);
 				// Preserve the existing value if validation fails
 				$sanitized[ $field ] = $existing_settings[ $field ] ?? '';
@@ -897,8 +905,31 @@ class OIDC_Admin {
 			}
 		}
 
-		foreach ( $url_fields as $field ) {
-			$value = esc_url_raw( $input[ $field ] ?? '' );
+		foreach ( self::URL_FIELDS as $field ) {
+			$env_var = 'SECURE_OIDC_' . strtoupper( $field );
+			if ( false !== getenv( $env_var ) && '' !== getenv( $env_var ) ) {
+				$sanitized[ $field ] = $existing_settings[ $field ] ?? '';
+				continue;
+			}
+
+			$submitted = $input[ $field ] ?? '';
+			$submitted = is_string( $submitted ) ? trim( $submitted ) : null;
+			$value     = esc_url_raw( $submitted ?? '' );
+
+			// A URL stripped by WordPress is not an intentional clear.
+			if ( '' !== $submitted && ! OIDC_Url::is_allowed_endpoint( $value ) ) {
+				add_settings_error(
+					'secure_oidc_login_settings',
+					$field . '_invalid_url',
+					sprintf(
+						/* translators: %s: provider URL field name. */
+						__( '%s was not saved. Enter a valid HTTPS URL.', 'secure-oidc-login' ),
+						ucwords( str_replace( '_', ' ', $field ) )
+					) . ' ' . $provider_notice
+				);
+				$provider_rejected = true;
+				continue;
+			}
 
 			// Validate length if max length is defined for this field
 			if ( isset( $max_lengths[ $field ] ) && strlen( $value ) > $max_lengths[ $field ] ) {
@@ -910,13 +941,21 @@ class OIDC_Admin {
 						__( '%1$s exceeds maximum length of %2$d characters.', 'secure-oidc-login' ),
 						ucwords( str_replace( '_', ' ', $field ) ),
 						$max_lengths[ $field ]
-					)
+					) . ' ' . $provider_notice
 				);
-				// Preserve the existing value if validation fails
-				$sanitized[ $field ] = $existing_settings[ $field ] ?? '';
+				$provider_rejected = true;
 			} else {
 				$sanitized[ $field ] = $value;
 			}
+		}
+
+		// Never combine one provider's endpoints with another's credentials or discovery data.
+		if ( $provider_rejected ) {
+			foreach ( array_merge( self::URL_FIELDS, $credential_fields ) as $field ) {
+				$sanitized[ $field ] = $existing_settings[ $field ] ?? '';
+			}
+			$input['token_endpoint_auth_method'] = $existing_settings['token_endpoint_auth_method'] ?? null;
+			unset( $input['id_token_signing_alg_values_supported'], $input['authorization_response_iss_parameter_supported'] );
 		}
 
 		foreach ( $checkbox_fields as $field ) {
@@ -999,17 +1038,26 @@ class OIDC_Admin {
 		// Sanitize authorization_response_iss_parameter_supported (hidden field set by
 		// discovery to '1' or '0'; rendered empty otherwise). An empty value means
 		// discovery did not run on this form submission.
+		$issuer    = Secure_OIDC_Login::get_setting( 'issuer', $sanitized );
 		$iss_input = $input['authorization_response_iss_parameter_supported'] ?? '';
 		if ( '1' === $iss_input || '0' === $iss_input ) {
 			$sanitized['authorization_response_iss_parameter_supported'] = ( '1' === $iss_input );
-		} elseif ( ( $sanitized['issuer'] ?? '' ) !== ( $existing_settings['issuer'] ?? '' ) ) {
-			// SECURITY: The flag was discovered for a specific issuer. If the issuer
-			// changes without a fresh discovery, the old provider's value must not
-			// carry over — the new IdP may not send the RFC 9207 iss parameter, and a
-			// stale "required" flag would hard-break every login against it.
-			$sanitized['authorization_response_iss_parameter_supported'] = false;
 		} else {
-			$sanitized['authorization_response_iss_parameter_supported'] = ! empty( $existing_settings['authorization_response_iss_parameter_supported'] );
+			$sanitized['authorization_response_iss_parameter_supported'] = Secure_OIDC_Login::requires_response_iss( $existing_settings, $issuer );
+		}
+
+		if ( $sanitized['authorization_response_iss_parameter_supported'] ) {
+			// Bind discovery to the effective provider without storing an environment URL.
+			$sanitized['authorization_response_iss_issuer_hash'] = hash( 'sha256', $issuer );
+		}
+
+		// While an override is active, retain evidence only for the unchanged database
+		// issuer. Once it is active again, its fresh discovery result takes precedence.
+		$stored_issuer = $sanitized['issuer'];
+		if ( '' !== $stored_issuer && $stored_issuer !== $issuer
+			&& $stored_issuer === ( $existing_settings['issuer'] ?? '' )
+			&& Secure_OIDC_Login::requires_response_iss( $existing_settings, $stored_issuer ) ) {
+			$sanitized['authorization_response_iss_stored_issuer_hash'] = hash( 'sha256', $stored_issuer );
 		}
 
 		return $sanitized;
@@ -1624,6 +1672,19 @@ class OIDC_Admin {
 				</p>
 			</div>
 			<?php
+		}
+
+		// Warn about existing insecure URLs even when HTTP is permitted for development.
+		foreach ( self::URL_FIELDS as $field ) {
+			$endpoint = Secure_OIDC_Login::get_setting( $field, $options );
+			if ( '' !== $endpoint && 0 !== strncasecmp( $endpoint, 'https://', 8 ) ) {
+				?>
+				<div class="notice notice-warning">
+					<p><?php esc_html_e( 'One or more OIDC provider URLs do not use HTTPS. Switch to HTTPS in your settings or environment variables to protect credentials and tokens.', 'secure-oidc-login' ); ?></p>
+				</div>
+				<?php
+				break;
+			}
 		}
 
 		// Check for required settings, including environment variables

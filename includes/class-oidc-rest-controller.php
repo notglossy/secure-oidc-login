@@ -226,16 +226,7 @@ class OIDC_REST_Controller extends WP_REST_Controller {
 	 * @return bool True if valid, false otherwise.
 	 */
 	public function validate_discovery_url_format( mixed $value, WP_REST_Request $request, string $param ): bool {
-		if ( empty( $value ) || ! is_string( $value ) ) {
-			return false;
-		}
-
-		// Check if it's a valid URL format
-		if ( ! filter_var( $value, FILTER_VALIDATE_URL ) ) {
-			return false;
-		}
-
-		return true;
+		return is_string( $value ) && '' !== OIDC_Url::endpoint_scheme( $value );
 	}
 
 	/**
@@ -396,9 +387,34 @@ class OIDC_REST_Controller extends WP_REST_Controller {
 	 * @return true|WP_Error True if valid, WP_Error with message if invalid.
 	 */
 	private function validate_discovery_url_ssrf( string $url ): bool|WP_Error {
-		$parsed = wp_parse_url( $url );
+		if ( ! OIDC_Url::is_allowed_endpoint( $url ) ) {
+			$scheme = OIDC_Url::endpoint_scheme( $url );
+			if ( '' === $scheme ) {
+				return new WP_Error(
+					'invalid_url',
+					__( 'Invalid discovery URL format.', 'secure-oidc-login' ),
+					array( 'status' => 400 )
+				);
+			}
 
-		if ( ! $parsed || empty( $parsed['host'] ) ) {
+			if ( 'http' !== $scheme ) {
+				return new WP_Error(
+					'invalid_scheme',
+					__( 'Discovery URL must use HTTP or HTTPS.', 'secure-oidc-login' ),
+					array( 'status' => 400 )
+				);
+			}
+
+			return new WP_Error(
+				'https_required',
+				__( 'Discovery URL must use HTTPS. Set SECURE_OIDC_ALLOW_INSECURE_DISCOVERY=true to allow HTTP for testing.', 'secure-oidc-login' ),
+				array( 'status' => 400 )
+			);
+		}
+
+		// WordPress may reject an authority accepted by the endpoint syntax check.
+		$parsed = wp_parse_url( $url );
+		if ( empty( $parsed['host'] ) ) {
 			return new WP_Error(
 				'invalid_url',
 				__( 'Invalid discovery URL format.', 'secure-oidc-login' ),
@@ -406,32 +422,9 @@ class OIDC_REST_Controller extends WP_REST_Controller {
 			);
 		}
 
-		$scheme = strtolower( $parsed['scheme'] ?? '' );
-		$host   = $parsed['host'];
-
-		// Check HTTPS requirement (can be bypassed with SECURE_OIDC_ALLOW_INSECURE_DISCOVERY for testing)
-		$allow_insecure = getenv( 'SECURE_OIDC_ALLOW_INSECURE_DISCOVERY' );
-		if ( 'https' !== $scheme && 'http' !== $scheme ) {
-			return new WP_Error(
-				'invalid_scheme',
-				__( 'Discovery URL must use HTTP or HTTPS.', 'secure-oidc-login' ),
-				array( 'status' => 400 )
-			);
-		}
-
-		if ( 'https' !== $scheme ) {
-			if ( false === $allow_insecure || 'true' !== strtolower( (string) $allow_insecure ) ) {
-				return new WP_Error(
-					'https_required',
-					__( 'Discovery URL must use HTTPS. Set SECURE_OIDC_ALLOW_INSECURE_DISCOVERY=true to allow HTTP for testing.', 'secure-oidc-login' ),
-					array( 'status' => 400 )
-				);
-			}
-		}
-
 		// Check for obviously blocked hosts with clear messages
 		$blocked_hosts = array( 'localhost', 'localhost.localdomain' );
-		if ( in_array( strtolower( $host ), $blocked_hosts, true ) ) {
+		if ( in_array( strtolower( $parsed['host'] ), $blocked_hosts, true ) ) {
 			return new WP_Error(
 				'localhost_blocked',
 				__( 'Discovery URL cannot point to localhost. For intranet IdPs, use the http_request_host_is_external filter.', 'secure-oidc-login' ),

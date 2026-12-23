@@ -346,6 +346,88 @@ class OIDCClientTest extends OIDCTestCase
     }
 
     /**
+     * @dataProvider rejectedDiscoveryIssuers
+     */
+    public function testDiscoveryRejectsUnsafeUrlsBeforeFetchingAndDuringDocumentValidation(
+        string $issuer,
+        bool $allowHttp,
+        bool $suggestHttp
+    ): void {
+        $name = 'SECURE_OIDC_ALLOW_INSECURE_DISCOVERY';
+        $previous = getenv($name);
+        putenv($allowHttp ? "$name=true" : $name);
+
+        try {
+            Functions\when('wp_safe_remote_get')->alias(static function () {
+                self::fail('Discovery must reject unsafe URLs before sending a request.');
+            });
+
+            $config = ['issuer' => $issuer];
+            $direct = $this->client->discover($issuer);
+            $manual = OIDC_Client::validate_discovery_document(
+                $config,
+                "$issuer/.well-known/openid-configuration"
+            );
+            $advertised = OIDC_Client::validate_discovery_document(
+                $config,
+                'https://idp.example.com/.well-known/openid-configuration'
+            );
+
+            foreach ([$direct, $manual, $advertised] as $result) {
+                $this->assertInstanceOf(WP_Error::class, $result);
+                if ($suggestHttp) {
+                    $this->assertSame('oidc_discovery_insecure_endpoint', $result->get_error_code());
+                    $this->assertStringContainsString("$name=true", $result->get_error_message());
+                } else {
+                    $this->assertSame('oidc_discovery_invalid_endpoint', $result->get_error_code());
+                    $this->assertStringNotContainsString($name, $result->get_error_message());
+                }
+            }
+            $this->assertStringContainsString('discovery url', strtolower($direct->get_error_message()));
+            $this->assertSame($direct->get_error_message(), $manual->get_error_message());
+            $this->assertStringContainsString('issuer', $advertised->get_error_message());
+        } finally {
+            putenv(false === $previous ? $name : "$name=$previous");
+        }
+    }
+
+    public static function rejectedDiscoveryIssuers(): iterable
+    {
+        yield 'HTTP by default' => ['http://idp.example.com', false, true];
+        yield 'unsupported scheme' => ['ftp://idp.example.com', false, false];
+        yield 'unsupported scheme with opt-in' => ['ftp://idp.example.com', true, false];
+        yield 'malformed HTTP' => ['http:///missing-host', false, false];
+        yield 'malformed HTTP with opt-in' => ['http://bad host.example.com', true, false];
+        yield 'malformed HTTPS' => ['https://idp.example.com:99999', false, false];
+    }
+
+    public function testHttpDiscoveryOptInStillRequiresMatchingIssuer(): void
+    {
+        $name = 'SECURE_OIDC_ALLOW_INSECURE_DISCOVERY';
+        $previous = getenv($name);
+        putenv("$name=true");
+
+        try {
+            $issuer = 'http://idp.example.com/tenant';
+            $config = ['issuer' => $issuer, 'token_endpoint' => "$issuer/token"];
+            Functions\when('wp_safe_remote_get')->alias(static function ($url) use ($issuer, $config) {
+                self::assertSame("$issuer/.well-known/openid-configuration", $url);
+                return ['body' => json_encode($config), 'response' => ['code' => 200]];
+            });
+
+            $this->assertSame($config, $this->client->discover("$issuer/"));
+            $result = OIDC_Client::validate_discovery_document(
+                $config,
+                'http://idp.example.com/other/.well-known/openid-configuration'
+            );
+            $this->assertInstanceOf(WP_Error::class, $result);
+            $this->assertSame('oidc_discovery_issuer_mismatch', $result->get_error_code());
+        } finally {
+            putenv(false === $previous ? $name : "$name=$previous");
+        }
+    }
+
+    /**
      * Test discover returns error on HTTP failure.
      */
     public function testDiscoverReturnsErrorOnHttpFailure(): void
@@ -2801,22 +2883,30 @@ class OIDCClientTest extends OIDCTestCase
     }
 
     /**
-     * Test validate_discovery_document rejects non-HTTPS endpoints by default.
+     * Only a valid HTTP endpoint should trigger the testing opt-in suggestion.
      */
     public function testValidateDiscoveryDocumentRejectsHttpEndpoint(): void
     {
-        putenv('SECURE_OIDC_ALLOW_INSECURE_DISCOVERY');
+        $name = 'SECURE_OIDC_ALLOW_INSECURE_DISCOVERY';
+        $previous = getenv($name);
+        putenv($name);
 
-        $config = $this->getSampleOIDCConfig();
-        $config['token_endpoint'] = 'http://idp.example.com/token';
+        try {
+            $config = $this->getSampleOIDCConfig();
+            $config['token_endpoint'] = 'http://idp.example.com/token';
 
-        $result = OIDC_Client::validate_discovery_document(
-            $config,
-            'https://idp.example.com/.well-known/openid-configuration'
-        );
+            $result = OIDC_Client::validate_discovery_document(
+                $config,
+                'https://idp.example.com/.well-known/openid-configuration'
+            );
 
-        $this->assertInstanceOf(WP_Error::class, $result);
-        $this->assertSame('oidc_discovery_insecure_endpoint', $result->get_error_code());
+            $this->assertInstanceOf(WP_Error::class, $result);
+            $this->assertSame('oidc_discovery_insecure_endpoint', $result->get_error_code());
+            $this->assertStringContainsString('token_endpoint must use HTTPS', $result->get_error_message());
+            $this->assertStringContainsString("$name=true", $result->get_error_message());
+        } finally {
+            putenv(false === $previous ? $name : "$name=$previous");
+        }
     }
 
     /**
@@ -2842,20 +2932,60 @@ class OIDCClientTest extends OIDCTestCase
     }
 
     /**
-     * Test validate_discovery_document rejects malformed endpoint URLs.
+     * @dataProvider invalidDiscoveryEndpoints
      */
-    public function testValidateDiscoveryDocumentRejectsMalformedEndpoint(): void
+    public function testValidateDiscoveryDocumentRejectsInvalidEndpointWithoutHttpSuggestion(
+        mixed $endpoint,
+        bool $allowHttp
+    ): void
+    {
+        $name = 'SECURE_OIDC_ALLOW_INSECURE_DISCOVERY';
+        $previous = getenv($name);
+        putenv($allowHttp ? "$name=true" : $name);
+
+        try {
+            $config = $this->getSampleOIDCConfig();
+            $config['jwks_uri'] = $endpoint;
+
+            $result = OIDC_Client::validate_discovery_document(
+                $config,
+                'https://idp.example.com/.well-known/openid-configuration'
+            );
+
+            $this->assertInstanceOf(WP_Error::class, $result);
+            $this->assertSame('oidc_discovery_invalid_endpoint', $result->get_error_code());
+            $this->assertStringContainsString('jwks_uri', $result->get_error_message());
+            $this->assertStringNotContainsString($name, $result->get_error_message());
+        } finally {
+            putenv(false === $previous ? $name : "$name=$previous");
+        }
+    }
+
+    public static function invalidDiscoveryEndpoints(): iterable
+    {
+        foreach ([false, true] as $allowHttp) {
+            $policy = $allowHttp ? 'HTTP allowed' : 'HTTP denied';
+            yield "FTP, $policy" => ['ftp://idp.example.com/keys', $allowHttp];
+            yield "WebSocket, $policy" => ['wss://idp.example.com/keys', $allowHttp];
+            yield "not a URL, $policy" => ['not a url', $allowHttp];
+            yield "missing host, $policy" => ['http:///keys', $allowHttp];
+            yield "whitespace, $policy" => ['http://idp.example.com/key set', $allowHttp];
+            yield "backslash, $policy" => ['http://idp.example.com\\keys', $allowHttp];
+            yield "non-string, $policy" => [['https://idp.example.com/keys'], $allowHttp];
+        }
+    }
+
+    public function testValidateDiscoveryDocumentAcceptsUnicodeHttpsEndpoint(): void
     {
         $config = $this->getSampleOIDCConfig();
-        $config['jwks_uri'] = 'not a url';
+        $config['jwks_uri'] = 'https://bücher.example.com/keys';
 
         $result = OIDC_Client::validate_discovery_document(
             $config,
             'https://idp.example.com/.well-known/openid-configuration'
         );
 
-        $this->assertInstanceOf(WP_Error::class, $result);
-        $this->assertSame('oidc_discovery_invalid_endpoint', $result->get_error_code());
+        $this->assertTrue($result);
     }
 
     /**
