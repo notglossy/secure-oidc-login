@@ -23,12 +23,16 @@ A secure OpenID Connect (OIDC) authentication plugin for WordPress that allows u
 
 ## Requirements
 
-- WordPress 5.8 or higher
+- WordPress 5.8 or higher, single-site only
 - PHP 8.1 or higher
 - HTTPS enabled (required for secure authentication)
 - Composer (for development and building)
 
 ## Installation
+
+WordPress Multisite is not supported. Secure OIDC Login cannot be activated on a network or an individual site in a network.
+
+**Upgrading a Multisite installation:** Confirm that administrators can sign in without this plugin before upgrading. After the update, the plugin does not run, even if WordPress still lists it as active. OIDC sign-in stops and the plugin no longer blocks native WordPress login. Deactivate it wherever it was enabled. Existing settings, identity links and sessions are not removed automatically. Review linked accounts and revoke any sessions you do not recognize.
 
 ### Option 1: Install Pre-built Package
 
@@ -452,8 +456,8 @@ Each WordPress account is linked to one identity, using the `sub` claim and the 
 If you move to a new provider, or yours changes its issuer URL or starts issuing new `sub` values, reset the links so users can be linked again by verified email:
 
 1. Pick a quiet time, have the new provider's settings ready, and stay signed in to WordPress as an administrator.
-2. Click **Reset Identity Links** at the bottom of **Settings > OIDC Auth**. On multisite, only network administrators can do this, and it covers the whole network. Everyone who is linked is signed out, except you.
-3. Save the new provider's settings straight away. On multisite, do this for every site that used the old provider, because a sign-in through it links the account to the old identity again.
+2. Click **Reset Identity Links** at the bottom of **Settings > OIDC Auth**. Everyone who is linked is signed out, except you.
+3. Save the new provider's settings straight away.
 4. Check that **Linked accounts** is 0. If someone signed in through the old provider in the meantime, reset again.
 5. Test the new sign-in in a private window before you sign out.
 

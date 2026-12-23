@@ -23,6 +23,28 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
+if ( is_multisite() ) {
+	register_activation_hook(
+		__FILE__,
+		static function () {
+			wp_die( esc_html__( 'Secure OIDC Login supports only single-site WordPress installations and cannot be activated on Multisite.', 'secure-oidc-login' ) );
+		}
+	);
+
+	$secure_oidc_multisite_notice = static function () {
+		if ( ! current_user_can( 'manage_options' ) && ! current_user_can( 'manage_network_plugins' ) ) {
+			return;
+		}
+
+		echo '<div class="notice notice-error"><p>';
+		echo esc_html__( 'Secure OIDC Login supports only single-site WordPress installations and is not running on Multisite. Deactivate it on the Plugins screen or ask your network administrator to deactivate it.', 'secure-oidc-login' );
+		echo '</p></div>';
+	};
+	add_action( 'admin_notices', $secure_oidc_multisite_notice );
+	add_action( 'network_admin_notices', $secure_oidc_multisite_notice );
+	return;
+}
+
 // Plugin version constant - used for cache busting and compatibility checks
 define( 'SECURE_OIDC_LOGIN_VERSION', '1.5.0' );
 // Plugin directory path constant - used for including files (has trailing slash)
