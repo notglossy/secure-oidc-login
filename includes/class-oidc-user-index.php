@@ -246,17 +246,45 @@ class OIDC_User_Index {
 	 * @return int|false Number of linked accounts, or false if the query failed.
 	 */
 	public static function count_linked_users(): int|false {
+		return self::count_users_with_meta( self::LEGACY_SUBJECT_META_KEY );
+	}
+
+	/**
+	 * Count distinct users for a metadata key, including during reset cleanup.
+	 *
+	 * @param string $meta_key User metadata key.
+	 * @return int|false User count, or false if the query failed.
+	 */
+	private static function count_users_with_meta( string $meta_key ): int|false {
 		global $wpdb;
 
 		$count = $wpdb->get_var(
 			$wpdb->prepare(
 				"SELECT COUNT(DISTINCT user_id) FROM {$wpdb->usermeta} WHERE meta_key = %s",
-				self::LEGACY_SUBJECT_META_KEY
+				$meta_key
 			)
 		);
 
-		// COUNT() always returns a row, so null means the query failed.
-		return null === $count ? false : (int) $count;
+		// COUNT() always returns a number. Never coerce a failed query to zero.
+		return is_numeric( $count ) ? (int) $count : false;
+	}
+
+	/**
+	 * Verify a reset operation when a drop-in cannot report the last SQL error.
+	 *
+	 * @param string $meta_key       User metadata key.
+	 * @param int    $expected_count Distinct users expected to have this key.
+	 * @return bool Whether the result can be trusted.
+	 */
+	private static function verify_reset_result( string $meta_key, int $expected_count ): bool {
+		global $wpdb;
+
+		$error = $wpdb->last_error ?? null;
+		if ( is_string( $error ) ) {
+			return '' === $error;
+		}
+
+		return self::count_users_with_meta( $meta_key ) === $expected_count;
 	}
 
 	/**
@@ -275,7 +303,11 @@ class OIDC_User_Index {
 		);
 
 		// get_col() returns an empty array when the query fails.
-		return '' === $wpdb->last_error ? array_map( 'intval', $ids ) : false;
+		if ( ! is_array( $ids ) || ! self::verify_reset_result( self::LEGACY_SUBJECT_META_KEY, count( $ids ) ) ) {
+			return false;
+		}
+
+		return array_map( 'intval', $ids );
 	}
 
 	/**
@@ -285,10 +317,8 @@ class OIDC_User_Index {
 	 * @return bool False if the database reported an error. Finding no rows is a success.
 	 */
 	public static function delete_for_all_users( string $meta_key ): bool {
-		global $wpdb;
-
 		// delete_metadata() also returns false when there is nothing to delete.
-		return delete_metadata( 'user', 0, $meta_key, '', true ) || '' === $wpdb->last_error;
+		return delete_metadata( 'user', 0, $meta_key, '', true ) || self::verify_reset_result( $meta_key, 0 );
 	}
 
 	/**

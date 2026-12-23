@@ -2544,6 +2544,81 @@ class OIDCAdminTest extends OIDCTestCase
     }
 
     /**
+     * @covers OIDC_User_Index::get_linked_user_ids
+     * @covers OIDC_User_Index::delete_for_all_users
+     * @covers OIDC_User_Index::verify_reset_result
+     * @covers OIDC_User_Index::count_users_with_meta
+     * @dataProvider resetWithoutLastErrorCases
+     */
+    public function testIdentityLinkResetWithoutLastError(array $ids, $linkedCount, $sidCount, int|false $expected, array $signedOut): void
+    {
+        $hadDatabase = array_key_exists('wpdb', $GLOBALS);
+        $previous = $GLOBALS['wpdb'] ?? null;
+        $this->stubIdentityLinkReset();
+        $GLOBALS['wpdb'] = new class($ids, $linkedCount, $sidCount) {
+            public string $usermeta = 'site_usermeta';
+
+            public function __construct(private array $ids, private $linkedCount, private $sidCount) {}
+
+            public function prepare(string $sql, string $key): string
+            {
+                return $key;
+            }
+
+            public function get_col(string $key): array
+            {
+                return $this->ids;
+            }
+
+            public function get_var(string $key)
+            {
+                return 'oidc_subject' === $key ? $this->linkedCount : $this->sidCount;
+            }
+        };
+        $outcome = null;
+        $deleted = [];
+        \WP_Session_Tokens::reset();
+        Functions\when('set_transient')->alias(function ($key, $value) use (&$outcome) {
+            $outcome = $value;
+            return true;
+        });
+        Functions\when('delete_metadata')->alias(function ($type, $id, $key) use (&$deleted) {
+            $deleted[] = $key;
+            return 'oidc_sid_hash' !== $key;
+        });
+
+        try {
+            $this->assertSame('redirect', $this->runIdentityLinkReset());
+            $this->assertSame(['count' => $expected], $outcome);
+            $this->assertSame($expected > 0, in_array('oidc_subject', $deleted, true));
+            $this->assertSame($signedOut, \WP_Session_Tokens::$destroyed_user_ids);
+            if (false === $expected && !$signedOut) {
+                $this->assertSame([], $deleted);
+            }
+        } finally {
+            \WP_Session_Tokens::reset();
+            if ($hadDatabase) {
+                $GLOBALS['wpdb'] = $previous;
+            } else {
+                unset($GLOBALS['wpdb']);
+            }
+        }
+    }
+
+    public static function resetWithoutLastErrorCases(): array
+    {
+        return [
+            'linked users and no session IDs' => [['1', '7'], '2', '0', 2, [7, 7]],
+            'empty site' => [[], 0, 0, 0, []],
+            'failed lookup with links remaining' => [[], '1', 0, false, []],
+            'unverifiable lookup' => [[], null, 0, false, []],
+            'incomplete list' => [['7'], '2', 0, false, []],
+            'session IDs remain' => [['1', '7'], '2', 1, false, [7]],
+            'failed cleanup verification' => [['1', '7'], '2', false, false, [7]],
+        ];
+    }
+
+    /**
      * Test a permitted, confirmed request signs out the other linked users,
      * resets the links and redirects.
      */
