@@ -69,6 +69,9 @@ class OIDCTokenRefreshTest extends OIDCTestCase
             public string $options = 'site_options';
             public array $locks = [];
             public array $claims = [];
+            public array $writers = [];
+            public string $generation = '0';
+            public bool $resetBusy = false;
             public array $queries = [];
             private array $args = [];
 
@@ -78,9 +81,37 @@ class OIDCTokenRefreshTest extends OIDCTestCase
                 return $sql;
             }
 
+            public function get_var(string $sql)
+            {
+                $this->queries[] = $sql;
+                if (str_contains($sql, 'oidc_reset_generation') || in_array('oidc_reset_generation', $this->args, true)) {
+                    return $this->resetBusy ? null : $this->generation;
+                }
+                if (str_contains($sql, 'oidc_reset_writer_')) {
+                    return (string) count($this->writers);
+                }
+                return '0';
+            }
+
             public function query(string $sql): int
             {
                 $this->queries[] = $sql;
+                if (str_starts_with($sql, 'INSERT') && str_starts_with((string) ($this->args[0] ?? ''), 'oidc_reset_writer_')) {
+                    [$key, $value] = $this->args;
+                    if (isset($this->writers[$key])) {
+                        return 0;
+                    }
+                    $this->writers[$key] = (string) $value;
+                    return 1;
+                }
+                if (str_starts_with($sql, 'DELETE') && str_starts_with((string) ($this->args[0] ?? ''), 'oidc_reset_writer_')) {
+                    $key = $this->args[0];
+                    if (!isset($this->writers[$key])) {
+                        return 0;
+                    }
+                    unset($this->writers[$key]);
+                    return 1;
+                }
                 if (str_starts_with($sql, 'INSERT IGNORE INTO site_options')) {
                     [$key, $value] = $this->args;
                     if (isset($this->locks[$key])) {
@@ -1776,6 +1807,89 @@ class OIDCTokenRefreshTest extends OIDCTestCase
         $this->assertTrue($result);
         $this->assertSame(['oidc_refresh_lock_123'], $GLOBALS['wpdb']->claims);
         $this->assertSame([], $GLOBALS['wpdb']->locks);
+    }
+
+    public function testRefreshSkipsHttpAndRevocationWhenResetBlocksWriter(): void
+    {
+        $GLOBALS['wpdb']->resetBusy = true;
+        $metadataInvalidated = false;
+        Functions\when('wp_cache_delete')->alias(
+            static function ($key, $group) use (&$metadataInvalidated): bool {
+                if ('user_meta' === $group) {
+                    $metadataInvalidated = true;
+                }
+                return true;
+            }
+        );
+        WP_Session_Tokens::$sessions = [123 => [['login' => 10]]];
+
+        $this->token_manager->shouldNotReceive('get_refresh_token');
+        $this->token_manager->shouldNotReceive('store_tokens');
+        $this->token_manager->shouldNotReceive('clear_tokens');
+        $this->client->shouldNotReceive('refresh_token');
+
+        $this->assertTrue($this->refresh->refresh(123));
+        $this->assertFalse($metadataInvalidated);
+        $this->assertSame([], $GLOBALS['wpdb']->locks);
+        $this->assertSame([], $GLOBALS['wpdb']->writers);
+        $this->assertCount(1, WP_Session_Tokens::get_instance(123)->get_all());
+        $this->assertSame([], WP_Session_Tokens::$destroyed_user_ids);
+    }
+
+    public function testRefreshRegistersWriterAndCleansItUpOnSuccess(): void
+    {
+        Functions\when('get_option')->justReturn(['enforce_refresh_token_rotation' => false]);
+        $newTokens = [
+            'access_token' => 'new-access-token',
+            'refresh_token' => 'new-refresh-token',
+            'expires_in' => 3600,
+        ];
+
+        $this->token_manager->shouldReceive('get_refresh_token')->with(123)->once()->andReturnUsing(
+            static function () {
+                \PHPUnit\Framework\Assert::assertCount(1, $GLOBALS['wpdb']->writers);
+                return 'old-refresh-token';
+            }
+        );
+        $this->client->shouldReceive('refresh_token')->with('old-refresh-token')->once()->andReturnUsing(
+            static function () use ($newTokens) {
+                \PHPUnit\Framework\Assert::assertCount(1, $GLOBALS['wpdb']->writers);
+                return $newTokens;
+            }
+        );
+        $this->token_manager->shouldReceive('was_refresh_token_rotated')->with(123, 'new-refresh-token')->once()->andReturn(true);
+        $this->token_manager->shouldReceive('store_tokens')->with(123, $newTokens)->once()->andReturnUsing(
+            static function () use ($newTokens) {
+                \PHPUnit\Framework\Assert::assertCount(1, $GLOBALS['wpdb']->writers);
+                return true;
+            }
+        );
+
+        $this->assertTrue($this->refresh->refresh(123));
+        $this->assertSame([], $GLOBALS['wpdb']->writers);
+        $this->assertSame([], $GLOBALS['wpdb']->locks);
+    }
+
+    public function testRefreshCleansUpWriterThroughErrorRevocationOutcome(): void
+    {
+        Functions\when('get_option')->justReturn([]);
+        WP_Session_Tokens::$sessions = [123 => [['login' => 10]]];
+
+        $this->token_manager->shouldReceive('get_refresh_token')->with(123)->once()->andReturn('old-refresh-token');
+        $this->client->shouldReceive('refresh_token')->with('old-refresh-token')->once()->andReturnUsing(
+            static function () {
+                \PHPUnit\Framework\Assert::assertCount(1, $GLOBALS['wpdb']->writers);
+                return new WP_Error('invalid_grant', 'Grant revoked');
+            }
+        );
+        $this->token_manager->shouldReceive('clear_tokens')->with(123)->once()->andReturn(true);
+
+        $result = $this->refresh->refresh(123);
+
+        $this->assertInstanceOf(WP_Error::class, $result);
+        $this->assertSame('oidc_sessions_revoked', $result->get_error_code());
+        $this->assertSame([], $GLOBALS['wpdb']->writers);
+        $this->assertSame([], WP_Session_Tokens::$sessions[123] ?? []);
     }
 
     /**

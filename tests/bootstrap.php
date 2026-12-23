@@ -70,7 +70,11 @@ if (!class_exists('wpdb')) {
         public function esc_like($s) { return addcslashes($s, '_%'); }
         public function prepare($q, ...$a) { $this->last_args = $a; return $q; }
         public $var = null;
-        public function get_var($q) { $this->queries[] = $q; return $this->var; }
+        public function get_var($q) {
+            $this->queries[] = $q;
+            // No previous identity reset and no active credential writers.
+            return str_contains($q, $this->options) ? '0' : $this->var;
+        }
         public $col = [];
         public $last_error = '';
         public function get_col($q) { $this->queries[] = $q; return $this->col; }

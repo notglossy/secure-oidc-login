@@ -270,55 +270,71 @@ class OIDC_User_Index {
 	}
 
 	/**
-	 * Verify a reset operation when a drop-in cannot report the last SQL error.
-	 *
-	 * @param string $meta_key       User metadata key.
-	 * @param int    $expected_count Distinct users expected to have this key.
-	 * @return bool Whether the result can be trusted.
-	 */
-	private static function verify_reset_result( string $meta_key, int $expected_count ): bool {
-		global $wpdb;
-
-		$error = $wpdb->last_error ?? null;
-		if ( is_string( $error ) ) {
-			return '' === $error;
-		}
-
-		return self::count_users_with_meta( $meta_key ) === $expected_count;
-	}
-
-	/**
 	 * Get the IDs of the accounts that are linked to an OIDC identity.
+	 *
+	 * On drop-ins that cannot report last_error the list length is checked
+	 * against an independent count. A numeric count mismatch may come from a
+	 * torn read during concurrent logins, so the whole lookup and count are
+	 * retried once. SQL errors, unreadable counts and persistent mismatches
+	 * fail closed without retrying.
 	 *
 	 * @return array<int, int>|false User IDs, or false if the query failed.
 	 */
 	public static function get_linked_user_ids(): array|false {
 		global $wpdb;
 
-		$ids = $wpdb->get_col(
-			$wpdb->prepare(
-				"SELECT DISTINCT user_id FROM {$wpdb->usermeta} WHERE meta_key = %s",
-				self::LEGACY_SUBJECT_META_KEY
-			)
-		);
+		for ( $attempt = 0; $attempt < 2; $attempt++ ) {
+			$ids = $wpdb->get_col(
+				$wpdb->prepare(
+					"SELECT DISTINCT user_id FROM {$wpdb->usermeta} WHERE meta_key = %s",
+					self::LEGACY_SUBJECT_META_KEY
+				)
+			);
 
-		// get_col() returns an empty array when the query fails.
-		if ( ! is_array( $ids ) || ! self::verify_reset_result( self::LEGACY_SUBJECT_META_KEY, count( $ids ) ) ) {
-			return false;
+			// get_col() returns an empty array when the query fails.
+			if ( ! is_array( $ids ) ) {
+				return false;
+			}
+
+			$error = $wpdb->last_error ?? null;
+			if ( is_string( $error ) ) {
+				return '' === $error ? array_map( 'intval', $ids ) : false;
+			}
+
+			$count = self::count_users_with_meta( self::LEGACY_SUBJECT_META_KEY );
+			if ( false === $count ) {
+				return false;
+			}
+			if ( $count === count( $ids ) ) {
+				return array_map( 'intval', $ids );
+			}
 		}
 
-		return array_map( 'intval', $ids );
+		return false;
 	}
 
 	/**
 	 * Delete a meta key from every user.
 	 *
+	 * On drop-ins without last_error, both a true and a false return from
+	 * delete_metadata() are confirmed by an independent count showing the key
+	 * is absent.
+	 *
 	 * @param string $meta_key The meta key.
-	 * @return bool False if the database reported an error. Finding no rows is a success.
+	 * @return bool False if the database reported an error or rows may remain. Finding no rows is a success.
 	 */
 	public static function delete_for_all_users( string $meta_key ): bool {
+		global $wpdb;
+
 		// delete_metadata() also returns false when there is nothing to delete.
-		return delete_metadata( 'user', 0, $meta_key, '', true ) || self::verify_reset_result( $meta_key, 0 );
+		delete_metadata( 'user', 0, $meta_key, '', true );
+
+		$error = $wpdb->last_error ?? null;
+		if ( is_string( $error ) ) {
+			return '' === $error;
+		}
+
+		return 0 === self::count_users_with_meta( $meta_key );
 	}
 
 	/**

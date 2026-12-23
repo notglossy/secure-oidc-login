@@ -2546,7 +2546,6 @@ class OIDCAdminTest extends OIDCTestCase
     /**
      * @covers OIDC_User_Index::get_linked_user_ids
      * @covers OIDC_User_Index::delete_for_all_users
-     * @covers OIDC_User_Index::verify_reset_result
      * @covers OIDC_User_Index::count_users_with_meta
      * @dataProvider resetWithoutLastErrorCases
      */
@@ -2558,21 +2557,42 @@ class OIDCAdminTest extends OIDCTestCase
         $GLOBALS['wpdb'] = new class($ids, $linkedCount, $sidCount) {
             public string $usermeta = 'site_usermeta';
 
+            public string $options = 'wp_options';
+
+            private ?string $meta_key = null;
+
             public function __construct(private array $ids, private $linkedCount, private $sidCount) {}
 
-            public function prepare(string $sql, string $key): string
+            public function prepare(string $sql, ...$args): string
             {
-                return $key;
+                $this->meta_key = isset($args[0]) && is_string($args[0]) ? $args[0] : null;
+                return $sql;
             }
 
-            public function get_col(string $key): array
+            public function get_col(string $sql): array
             {
                 return $this->ids;
             }
 
-            public function get_var(string $key)
+            public function get_var(string $sql)
             {
-                return 'oidc_subject' === $key ? $this->linkedCount : $this->sidCount;
+                if (str_contains($sql, $this->options)) {
+                    // Guard live-writer count / generation reads.
+                    return '0';
+                }
+                if ('oidc_subject' === $this->meta_key) {
+                    return $this->linkedCount;
+                }
+                if ('oidc_sid_hash' === $this->meta_key) {
+                    return $this->sidCount;
+                }
+                // Token rows are gone independently of the SID outcome.
+                return '0';
+            }
+
+            public function query(string $sql): int
+            {
+                return 1;
             }
         };
         $outcome = null;
@@ -2641,13 +2661,14 @@ class OIDCAdminTest extends OIDCTestCase
 
         $this->assertSame('redirect', $this->runIdentityLinkReset());
         $this->assertSame(['secure_oidc_identity_links_reset', ['count' => 5]], $outcome);
-        $this->assertSame([7, 9], $signed_out['oidc_subject'], 'Everyone but the current user (1) is signed out');
+        $this->assertSame([7, 9, 7, 9], $signed_out['oidc_subject'], 'Both sign-out passes ran before unlinking, for everyone but the current user (1)');
         $this->assertArrayHasKey('oidc_refresh_token', $signed_out);
         $this->assertArrayHasKey('oidc_sid_hash', $signed_out, 'Session IDs of the old provider are forgotten');
     }
 
     /**
-     * Test someone who signs in while the reset runs is signed out as well.
+     * Test someone who signs in while the reset runs is signed out before
+     * unlinking, and that an interrupted reset can be retried via its links.
      */
     public function testIdentityLinkResetSignsOutUsersWhoSignInMeanwhile(): void
     {
@@ -2655,18 +2676,120 @@ class OIDCAdminTest extends OIDCTestCase
         Functions\when('set_transient')->justReturn(true);
         $GLOBALS['wpdb']->col = ['1', '7'];
         \WP_Session_Tokens::reset();
-        Functions\when('delete_metadata')->alias(function ($type, $id, $key) {
+        $signed_out_at_unlink = null;
+        $interrupted = false;
+        Functions\when('delete_metadata')->alias(function ($type, $id, $key) use (&$signed_out_at_unlink, &$interrupted) {
             if ('oidc_access_token' === $key) {
                 // After the first sign-out: user 7 signs in again, user 9 for the first time.
                 $GLOBALS['wpdb']->col = ['1', '7', '9'];
-            } elseif ('oidc_subject' === $key) {
-                \WP_Session_Tokens::reset();
+            } elseif ('oidc_subject' === $key && !$interrupted) {
+                $interrupted = true;
+                $signed_out_at_unlink = \WP_Session_Tokens::$destroyed_user_ids;
+                // Simulate an interruption as unlinking begins; links remain.
+                throw new \RuntimeException('interrupted');
+            }
+            return true;
+        });
+
+        $this->assertSame('interrupted', $this->runIdentityLinkReset());
+        $this->assertSame([7, 7, 9], $signed_out_at_unlink, 'Both passes already signed out users before unlinking, except the current user (1)');
+
+        // The links were never removed, so running the reset again completes.
+        $_POST['_wpnonce'] = 'nonce';
+        $this->assertSame('redirect', $this->runIdentityLinkReset());
+    }
+
+    public function testResetKeepsLinksWhenSessionRevocationFails(): void
+    {
+        $this->stubIdentityLinkReset();
+        $GLOBALS['wpdb']->col = ['7'];
+        \WP_Session_Tokens::$sessions[7] = [['expiration' => time() + 3600]];
+        \WP_Session_Tokens::$failed_destroy_user = 7;
+        Functions\expect('delete_metadata')->never();
+        Functions\expect('set_transient')->once()->with('secure_oidc_identity_links_reset', ['count' => false], \Mockery::type('int'));
+        try {
+            $this->assertSame('redirect', $this->runIdentityLinkReset());
+            $this->assertNotEmpty(\WP_Session_Tokens::get_instance(7)->get_all());
+        } finally {
+            \WP_Session_Tokens::reset();
+        }
+    }
+
+    /**
+     * Test the reset aborts without touching links when another reset holds the lease.
+     */
+    public function testIdentityLinkResetAbortsWhenResetLeaseIsContended(): void
+    {
+        $outcome = null;
+        $this->stubIdentityLinkReset();
+        $wpdb = new class extends \wpdb {
+            public function query($q)
+            {
+                // INSERT IGNORE finds an existing lease row and the idle/expired
+                // claim UPDATE matches no row: another reset is active.
+                return 0;
+            }
+        };
+        $wpdb->var = '5';
+        $wpdb->col = ['1', '7'];
+        $GLOBALS['wpdb'] = $wpdb;
+        \WP_Session_Tokens::reset();
+        Functions\when('set_transient')->alias(function ($key, $value) use (&$outcome) {
+            $outcome = $value;
+            return true;
+        });
+        Functions\expect('delete_metadata')->never();
+
+        $this->assertSame('redirect', $this->runIdentityLinkReset());
+        $this->assertSame(['count' => false], $outcome);
+        $this->assertSame([], \WP_Session_Tokens::$destroyed_user_ids);
+    }
+
+    /**
+     * Test losing reset ownership during cleanup aborts before unlinking and releases in finally.
+     */
+    #[\PHPUnit\Framework\Attributes\TestWith([['1', '7']])]
+    #[\PHPUnit\Framework\Attributes\TestWith([['1']])]
+    public function testIdentityLinkResetAbortsBeforeUnlinkWhenOwnershipIsLost(array $ids): void
+    {
+        $outcome = null;
+        $deleted = [];
+        $this->stubIdentityLinkReset();
+        $wpdb = new class extends \wpdb {
+            public bool $lose_lease = false;
+
+            public int $updates_after_loss = 0;
+
+            public function query($q)
+            {
+                if ($this->lose_lease && str_contains($q, 'AND option_value = %s')) {
+                    $this->updates_after_loss++;
+                    $this->queries[] = $q;
+                    return 0;
+                }
+                return parent::query($q);
+            }
+        };
+        $wpdb->var = '5';
+        $wpdb->col = $ids;
+        $GLOBALS['wpdb'] = $wpdb;
+        Functions\when('set_transient')->alias(function ($key, $value) use (&$outcome) {
+            $outcome = $value;
+            return true;
+        });
+        Functions\when('delete_metadata')->alias(function ($type, $id, $key) use (&$deleted, $wpdb) {
+            $deleted[] = $key;
+            if ('oidc_sid_hash' === $key) {
+                // Ownership is lost after the first revocation pass completes.
+                $wpdb->lose_lease = true;
             }
             return true;
         });
 
         $this->assertSame('redirect', $this->runIdentityLinkReset());
-        $this->assertSame([7, 9], \WP_Session_Tokens::$destroyed_user_ids, 'Signed out after unlinking, except the current user (1)');
+        $this->assertSame(['count' => false], $outcome);
+        $this->assertNotContains('oidc_subject', $deleted);
+        $this->assertGreaterThanOrEqual(2, $wpdb->updates_after_loss, 'Lease renewal failed and end_reset still released the lease');
     }
 
     /**

@@ -522,10 +522,12 @@ Each WordPress account is linked to one identity, using the `sub` claim and the 
 If you move to a new provider, or yours changes its issuer URL or starts issuing new `sub` values, reset the links so users can be linked again by verified email:
 
 1. Verify another way to sign in as an administrator. Pick a quiet time, prepare the new settings without activating them, and stay signed in to WordPress as an administrator.
-2. Click **Reset Identity Links** at the bottom of **Settings > OIDC Auth**. Everyone who is linked is signed out, except you.
+2. Click **Reset Identity Links** at the bottom of **Settings > OIDC Auth**. The plugin signs out all other linked accounts and removes the old provider's tokens and session IDs, including yours. If a sign-in or token refresh is writing account data, the reset can stop. Wait for it to finish and retry the reset before changing providers.
 3. Immediately after the reset, save the new provider's settings or activate the changed `SECURE_OIDC_ISSUER`. The override takes effect without a settings save.
 4. Check that **Linked accounts** is 0. If someone signed in through the old provider in the meantime, reset again.
 5. Test the new sign-in in a private window before you sign out.
+
+Anyone who started signing in before the reset must restart sign-in. If the reset is interrupted, run it again before switching providers. The plugin completes sign-out and credential cleanup before removing identity links.
 
 Always reset links before the issuer changes. Links made by version 1.4.0 or earlier have no issuer until that user next signs in. Until then, a new provider that reuses a `sub` value from the old one could sign someone in to the wrong account.
 

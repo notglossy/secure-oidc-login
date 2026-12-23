@@ -173,35 +173,47 @@ class OIDC_Admin {
 	 * @return int|false Number of accounts that were linked, or false on failure.
 	 */
 	private function reset_identity_links(): int|false {
-		// Sign out first: a back-channel logout can no longer find these users once
-		// they are unlinked, and an interrupted reset can simply be run again.
-		$user_ids = OIDC_User_Index::get_linked_user_ids();
+		$owner = OIDC_Reset_Guard::begin_reset();
 
-		if ( false === $user_ids ) {
+		if ( null === $owner ) {
 			return false;
 		}
 
-		$this->destroy_other_users_sessions( $user_ids );
+		try {
+			// Complete revocation before unlinking: a back-channel logout can no
+			// longer find unlinked users, and while the links remain an interrupted
+			// reset can simply be run again.
+			$user_ids = OIDC_User_Index::get_linked_user_ids();
 
-		if ( ! ( new OIDC_Token_Manager() )->clear_all_tokens()
-			|| ! OIDC_User_Index::delete_for_all_users( OIDC_Backchannel_Logout::SID_HASH_META_KEY ) ) {
-			return false;
+			if ( false === $user_ids || ! $this->destroy_other_users_sessions( $user_ids, $owner ) ) {
+				return false;
+			}
+
+			if ( ! OIDC_Reset_Guard::renew_reset( $owner )
+				|| ! ( new OIDC_Token_Manager() )->clear_all_tokens()
+				|| ! OIDC_User_Index::delete_for_all_users( OIDC_Backchannel_Logout::SID_HASH_META_KEY ) ) {
+				return false;
+			}
+
+			// SECURITY: Signing out many users takes seconds, and someone can sign in
+			// meanwhile. Read the list again and sign out a second time BEFORE
+			// unlinking, so no session outlives its link and a failed second pass can
+			// still be retried against the existing links.
+			$user_ids = OIDC_User_Index::get_linked_user_ids();
+
+			if ( false === $user_ids || ! $this->destroy_other_users_sessions( $user_ids, $owner ) ) {
+				return false;
+			}
+
+			// Never unlink if this reset no longer owns the lease.
+			if ( ! OIDC_Reset_Guard::renew_reset( $owner ) ) {
+				return false;
+			}
+
+			return OIDC_User_Index::unlink_all_users();
+		} finally {
+			OIDC_Reset_Guard::end_reset( $owner );
 		}
-
-		// SECURITY: Signing out many users takes seconds, and someone can sign in
-		// meanwhile. Read the list again and repeat the sign-out after unlinking, so
-		// that session does not outlive its link.
-		$user_ids = OIDC_User_Index::get_linked_user_ids();
-
-		if ( false === $user_ids ) {
-			return false;
-		}
-
-		$count = OIDC_User_Index::unlink_all_users();
-
-		$this->destroy_other_users_sessions( $user_ids );
-
-		return $count;
 	}
 
 	/**
@@ -210,12 +222,28 @@ class OIDC_Admin {
 	 * The current user stays signed in so they can finish changing provider.
 	 *
 	 * @param array<int, int> $user_ids The WordPress user IDs.
-	 * @return void
+	 * @param string          $owner    Reset lease owner used to renew long loops.
+	 * @return bool False if ownership was lost or sessions could not be cleared.
 	 */
-	private function destroy_other_users_sessions( array $user_ids ): void {
-		foreach ( array_diff( $user_ids, array( get_current_user_id() ) ) as $user_id ) {
-			WP_Session_Tokens::get_instance( $user_id )->destroy_all();
+	private function destroy_other_users_sessions( array $user_ids, string $owner ): bool {
+		$user_ids = array_values( array_diff( $user_ids, array( get_current_user_id() ) ) );
+
+		foreach ( $user_ids as $index => $user_id ) {
+			if ( 0 === $index % 50 && ! OIDC_Reset_Guard::renew_reset( $owner ) ) {
+				return false;
+			}
+
+			$sessions = WP_Session_Tokens::get_instance( $user_id );
+			$sessions->destroy_all();
+
+			// Guard against partial session deletion while links are still present;
+			// a failed reset can be run again by an administrator.
+			if ( array() !== $sessions->get_all() ) {
+				return false;
+			}
 		}
+
+		return true;
 	}
 
 	/**

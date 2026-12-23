@@ -134,6 +134,7 @@ require_once SECURE_OIDC_LOGIN_PLUGIN_DIR . 'includes/class-oidc-client.php';
 require_once SECURE_OIDC_LOGIN_PLUGIN_DIR . 'includes/class-oidc-state-binding.php';
 require_once SECURE_OIDC_LOGIN_PLUGIN_DIR . 'includes/class-oidc-admin.php';
 require_once SECURE_OIDC_LOGIN_PLUGIN_DIR . 'includes/class-oidc-user-index.php';
+require_once SECURE_OIDC_LOGIN_PLUGIN_DIR . 'includes/class-oidc-reset-guard.php';
 require_once SECURE_OIDC_LOGIN_PLUGIN_DIR . 'includes/class-oidc-user-handler.php';
 require_once SECURE_OIDC_LOGIN_PLUGIN_DIR . 'includes/class-oidc-token-crypto.php';
 require_once SECURE_OIDC_LOGIN_PLUGIN_DIR . 'includes/class-oidc-rest-controller.php';
@@ -647,6 +648,14 @@ class Secure_OIDC_Login {
 		// Record this login attempt
 		$this->rate_limiter->record_attempt( 'login' );
 
+		// Read the reset generation before the settings snapshot so a login started
+		// during or after a reset cannot bind to a pre-reset generation.
+		$generation = OIDC_Reset_Guard::generation();
+		if ( null === $generation ) {
+			$this->handle_error( 'session_expired' );
+			return;
+		}
+
 		$options = self::load_settings();
 
 		// Get settings with environment variable support
@@ -670,7 +679,14 @@ class Secure_OIDC_Login {
 		$state         = wp_generate_password( 32, false );
 		$state_binding = OIDC_State_Binding::generate();
 		$this->set_state_cookie( $state_binding, $state_ttl );
-		set_transient( 'oidc_state_' . $state, OIDC_State_Binding::hash( $state_binding ), $state_ttl );
+		set_transient(
+			'oidc_state_' . $state,
+			array(
+				'hash'       => OIDC_State_Binding::hash( $state_binding ),
+				'generation' => $generation,
+			),
+			$state_ttl
+		);
 
 		// SECURITY: Nonce prevents token replay attacks. The nonce is embedded in
 		// the ID token by the IdP and must match our expected value. This ensures
@@ -810,7 +826,13 @@ class Secure_OIDC_Login {
 			? sanitize_text_field( wp_unslash( $_COOKIE[ $cookie_name ] ) )
 			: '';
 
-		if ( ! OIDC_State_Binding::is_valid( $stored_state, $state_cookie ) ) {
+		// Legacy scalar transients predate generation binding and belong to '0'.
+		$stored_hash         = is_array( $stored_state ) ? ( $stored_state['hash'] ?? null ) : $stored_state;
+		$expected_generation = is_array( $stored_state ) && isset( $stored_state['generation'] ) && is_string( $stored_state['generation'] )
+			? $stored_state['generation']
+			: '0';
+
+		if ( ! OIDC_State_Binding::is_valid( $stored_hash, $state_cookie ) ) {
 			delete_transient( 'oidc_state_' . $state );
 			delete_transient( 'oidc_nonce_' . $state );
 			delete_transient( 'oidc_code_verifier_' . $state );
@@ -948,57 +970,73 @@ class Secure_OIDC_Login {
 			return;
 		}
 
-		// Find existing or create new WordPress user
-		$user = $this->user_handler->get_or_create_user( $id_token_claims, $userinfo );
-
-		if ( is_wp_error( $user ) ) {
-			$this->handle_error( 'user_provisioning_failed', $user->get_error_message() );
+		// Hold a reset-writer slot from before user linking until tokens, SID and the
+		// auth cookie are written. Never call handle_error(), wp_login or exit while
+		// holding the slot: those run only after end_write() in the finally block.
+		$writer = OIDC_Reset_Guard::begin_write( $expected_generation );
+		if ( null === $writer ) {
+			$this->handle_error( 'session_expired' );
 			return;
 		}
 
-		// SECURITY: Store tokens encrypted at rest to protect against database compromises.
-		// JWTs contain sensitive user information and session identifiers. If the database
-		// is leaked, unencrypted tokens could allow session hijacking or information disclosure.
-		// We use Sodium ChaCha20-Poly1305-IETF authenticated encryption for confidentiality and integrity.
-		// SECURITY: Authentication FAILS if encryption fails - we never store plaintext tokens.
+		$login_error = '';
+		$log_context = '';
+		try {
+			// Find existing or create new WordPress user
+			$user = $this->user_handler->get_or_create_user( $id_token_claims, $userinfo );
 
-		// Prepare tokens for storage - always include access_token and id_token
-		$tokens_to_store = array(
-			'access_token' => $tokens['access_token'],
-			'id_token'     => $tokens['id_token'],
-			'expires_in'   => $tokens['expires_in'] ?? 3600,
-		);
+			if ( is_wp_error( $user ) ) {
+				$login_error = 'user_provisioning_failed';
+				$log_context = $user->get_error_message();
+			} else {
+				// SECURITY: Store tokens encrypted at rest to protect against database compromises.
+				// JWTs contain sensitive user information and session identifiers. If the database
+				// is leaked, unencrypted tokens could allow session hijacking or information disclosure.
+				// We use Sodium ChaCha20-Poly1305-IETF authenticated encryption for confidentiality and integrity.
+				// SECURITY: Authentication FAILS if encryption fails - we never store plaintext tokens.
 
-		// Include refresh token if:
-		// 1. Single logout is enabled (existing behavior), OR
-		// 2. Auto token refresh is enabled (new M3 feature)
-		if ( ! empty( $tokens['refresh_token'] ) &&
-			( self::get_bool_setting( 'enable_single_logout', $options ) || self::get_bool_setting( 'enable_auto_token_refresh', $options ) ) ) {
-			$tokens_to_store['refresh_token'] = $tokens['refresh_token'];
+				// Prepare tokens for storage - always include access_token and id_token
+				$tokens_to_store = array(
+					'access_token' => $tokens['access_token'],
+					'id_token'     => $tokens['id_token'],
+					'expires_in'   => $tokens['expires_in'] ?? 3600,
+				);
+
+				// Include refresh token if:
+				// 1. Single logout is enabled (existing behavior), OR
+				// 2. Auto token refresh is enabled (new M3 feature)
+				if ( ! empty( $tokens['refresh_token'] ) &&
+					( self::get_bool_setting( 'enable_single_logout', $options ) || self::get_bool_setting( 'enable_auto_token_refresh', $options ) ) ) {
+					$tokens_to_store['refresh_token'] = $tokens['refresh_token'];
+				}
+
+				// Establish WordPress session. "Remember" controls the auth cookie lifetime:
+				// enabled (default) gives WordPress's 14-day persistent cookie, disabled gives
+				// a session cookie that aligns the WP session more closely with the IdP session.
+				$remember = self::get_bool_setting( 'remember_user', $options, true );
+
+				/**
+				 * Filter whether the OIDC login should set a persistent ("remember me") auth cookie.
+				 *
+				 * @param bool                 $remember        Whether to set a persistent cookie.
+				 * @param WP_User              $user            The user being logged in.
+				 * @param array<string, mixed> $id_token_claims Validated ID token claims.
+				 */
+				$remember = (bool) apply_filters( 'secure_oidc_login_remember_user', $remember, $user, $id_token_claims );
+
+				// Hold the per-user session claim across all credential writes and auth
+				// cookie creation. It is released before handle_error() or wp_login.
+				$login_error = $this->establish_login_session( $user, $tokens_to_store, $id_token_claims, $remember );
+				if ( '' !== $login_error && 'token_storage_failed' !== $login_error ) {
+					$log_context = 'Session claim contended during sign-in.';
+				}
+			}
+		} finally {
+			OIDC_Reset_Guard::end_write( $writer );
 		}
 
-		// Establish WordPress session. "Remember" controls the auth cookie lifetime:
-		// enabled (default) gives WordPress's 14-day persistent cookie, disabled gives
-		// a session cookie that aligns the WP session more closely with the IdP session.
-		$remember = self::get_bool_setting( 'remember_user', $options, true );
-
-		/**
-		 * Filter whether the OIDC login should set a persistent ("remember me") auth cookie.
-		 *
-		 * @param bool                 $remember        Whether to set a persistent cookie.
-		 * @param WP_User              $user            The user being logged in.
-		 * @param array<string, mixed> $id_token_claims Validated ID token claims.
-		 */
-		$remember = (bool) apply_filters( 'secure_oidc_login_remember_user', $remember, $user, $id_token_claims );
-
-		// Hold the per-user session claim across all credential writes and auth
-		// cookie creation. It is released before handle_error() or wp_login.
-		$login_error = $this->establish_login_session( $user, $tokens_to_store, $id_token_claims, $remember );
 		if ( '' !== $login_error ) {
-			$this->handle_error(
-				$login_error,
-				'token_storage_failed' === $login_error ? '' : 'Session claim contended during sign-in.'
-			);
+			$this->handle_error( $login_error, $log_context );
 			return;
 		}
 

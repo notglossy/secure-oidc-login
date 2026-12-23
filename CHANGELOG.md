@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - Reset Identity Links now works with database drop-ins that omit `last_error`. If the plugin cannot verify the linked accounts or confirm cleanup, it stops before unlinking them. (#107)
+- Reset Identity Links now finishes sign-out and credential cleanup before unlinking accounts. Sign-ins started before the reset must restart. If a sign-in or refresh is updating account data, retry the reset before switching providers.
 - An unknown `kid` or invalid signature now triggers one verification retry with fresh keys when the cooldown allows. All JWKS fetches share a site-wide 60-second cooldown, including requests with an empty cache and failed fetches. Cached keys remain usable during the cooldown.
 - Signing out of one browser keeps shared tokens while other WordPress sessions remain, so those sessions still get refresh checks. Single Logout still sends the available `id_token_hint`.
 - A late refresh response or simultaneous logout no longer overwrites or clears the tokens from a newer sign-in.

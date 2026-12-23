@@ -412,42 +412,54 @@ class OIDC_Token_Refresh {
 			return $enforced;
 		}
 
-		wp_cache_delete( $user_id, 'user_meta' );
-		if ( $automatic && ! $this->still_needs_refresh( $user_id ) ) {
+		// Register as an in-flight writer before reading or mutating token state so
+		// a credential reset cannot interleave with refresh storage or revocation.
+		$writer = OIDC_Reset_Guard::begin_write();
+		if ( null === $writer ) {
 			$this->release_refresh_lock( $user_id, $acquired_at );
 			return true;
 		}
 
-		$phase_owner = $acquired_at;
-		$result      = $this->refresh_locked( $user_id, $acquired_at, $phase_owner );
-		if ( is_wp_error( $result ) ) {
-			// CAS into exclusive commit/enforce phase from our exact current owner
-			// before revoking, renewing the lease timestamp after in-flight HTTP.
-			// If a session claim replaced us (late invalid_grant or pre-HTTP/
-			// pre-store supersession), 0 rows match: never touch the replacement
-			// or revoke the new session's sessions.
-			$enforcing_value = str_ends_with( $phase_owner, ':enforcing' )
-				? $phase_owner
-				: ( time() + self::REFRESH_LEASE_OFFSET ) . ':' . bin2hex( random_bytes( 8 ) ) . ':enforcing';
-			if ( $phase_owner !== $enforcing_value && ! $this->transition_refresh_lock( $user_id, $phase_owner, $enforcing_value ) ) {
-				return $result;
+		try {
+			wp_cache_delete( $user_id, 'user_meta' );
+			if ( $automatic && ! $this->still_needs_refresh( $user_id ) ) {
+				$this->release_refresh_lock( $user_id, $acquired_at );
+				return true;
 			}
 
-			$enforced = $this->enforce_session_limit( $user_id, $result );
-			if ( is_wp_error( $enforced ) && 'oidc_sessions_revoked' === $enforced->get_error_code() ) {
-				// Distinct replaceable tombstone: a new login/logout can claim it.
-				$this->transition_refresh_lock( $user_id, $enforcing_value, time() . ':revoked' );
-			} elseif ( is_wp_error( $enforced ) ) {
-				// Retry cooldown uses normal failure timestamp and TTL.
-				$this->transition_refresh_lock( $user_id, $enforcing_value, time() . ':failed' );
+			$phase_owner = $acquired_at;
+			$result      = $this->refresh_locked( $user_id, $acquired_at, $phase_owner );
+			if ( is_wp_error( $result ) ) {
+				// CAS into exclusive commit/enforce phase from our exact current owner
+				// before revoking, renewing the lease timestamp after in-flight HTTP.
+				// If a session claim replaced us (late invalid_grant or pre-HTTP/
+				// pre-store supersession), 0 rows match: never touch the replacement
+				// or revoke the new session's sessions.
+				$enforcing_value = str_ends_with( $phase_owner, ':enforcing' )
+					? $phase_owner
+					: ( time() + self::REFRESH_LEASE_OFFSET ) . ':' . bin2hex( random_bytes( 8 ) ) . ':enforcing';
+				if ( $phase_owner !== $enforcing_value && ! $this->transition_refresh_lock( $user_id, $phase_owner, $enforcing_value ) ) {
+					return $result;
+				}
+
+				$enforced = $this->enforce_session_limit( $user_id, $result );
+				if ( is_wp_error( $enforced ) && 'oidc_sessions_revoked' === $enforced->get_error_code() ) {
+					// Distinct replaceable tombstone: a new login/logout can claim it.
+					$this->transition_refresh_lock( $user_id, $enforcing_value, time() . ':revoked' );
+				} elseif ( is_wp_error( $enforced ) ) {
+					// Retry cooldown uses normal failure timestamp and TTL.
+					$this->transition_refresh_lock( $user_id, $enforcing_value, time() . ':failed' );
+				}
+				return $enforced;
 			}
-			return $enforced;
+
+			// refresh_locked already CAS'd into ':enforcing' before store_tokens.
+			$this->release_refresh_lock( $user_id, $phase_owner );
+			$this->log_refresh_success( $user_id );
+			return true;
+		} finally {
+			OIDC_Reset_Guard::end_write( $writer );
 		}
-
-		// refresh_locked already CAS'd into ':enforcing' before store_tokens.
-		$this->release_refresh_lock( $user_id, $phase_owner );
-		$this->log_refresh_success( $user_id );
-		return true;
 	}
 
 	/**

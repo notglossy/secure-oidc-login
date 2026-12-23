@@ -365,6 +365,181 @@ class OIDCUserIndexTest extends OIDCTestCase
     }
 
     /**
+     * Build a wpdb stand-in without a usable last_error report.
+     *
+     * @param array<int, array<int, string>> $cols     Successive get_col() results.
+     * @param array<int, mixed>              $vars     Successive get_var() results.
+     * @param string|null                    $lastError Value for last_error.
+     * @return object The wpdb stand-in.
+     */
+    private function makeDropInDatabase(array $cols, array $vars, ?string $lastError = null): object
+    {
+        return new class($cols, $vars, $lastError) {
+            public string $usermeta = 'wp_usermeta';
+            public $last_error;
+            public int $colCalls = 0;
+            public int $varCalls = 0;
+
+            public function __construct(private array $cols, private array $vars, ?string $error)
+            {
+                $this->last_error = $error;
+            }
+
+            public function prepare(string $sql, ...$args): string
+            {
+                return $sql;
+            }
+
+            public function get_col(string $sql): array|false
+            {
+                $result = $this->cols[min($this->colCalls, count($this->cols) - 1)];
+                $this->colCalls++;
+                return $result;
+            }
+
+            public function get_var(string $sql)
+            {
+                $result = $this->vars[min($this->varCalls, count($this->vars) - 1)];
+                $this->varCalls++;
+                return $result;
+            }
+        };
+    }
+
+    /**
+     * A torn read whose count disagrees once recovers on the single retry.
+     */
+    public function testGetLinkedUserIdsRetriesOnceOnTransientMismatch(): void
+    {
+        $previous = $GLOBALS['wpdb'] ?? null;
+        $db = $this->makeDropInDatabase([[], ['3', '7']], ['2', '2']);
+        $GLOBALS['wpdb'] = $db;
+
+        try {
+            $this->assertSame([3, 7], OIDC_User_Index::get_linked_user_ids());
+            $this->assertSame(2, $db->colCalls);
+            $this->assertSame(2, $db->varCalls);
+        } finally {
+            $GLOBALS['wpdb'] = $previous;
+        }
+    }
+
+    /**
+     * A mismatch that persists after the retry fails closed without a third try.
+     */
+    public function testGetLinkedUserIdsFailsClosedOnPersistentMismatch(): void
+    {
+        $previous = $GLOBALS['wpdb'] ?? null;
+        $db = $this->makeDropInDatabase([['3'], ['3']], ['2', '2']);
+        $GLOBALS['wpdb'] = $db;
+
+        try {
+            $this->assertFalse(OIDC_User_Index::get_linked_user_ids());
+            $this->assertSame(2, $db->colCalls);
+            $this->assertSame(2, $db->varCalls);
+        } finally {
+            $GLOBALS['wpdb'] = $previous;
+        }
+    }
+
+    /**
+     * Unreadable counts and explicit SQL errors fail closed without a retry.
+     */
+    public function testGetLinkedUserIdsDoesNotRetryFailures(): void
+    {
+        $previous = $GLOBALS['wpdb'] ?? null;
+
+        try {
+            foreach ([null, false, 'not-a-count'] as $unreadable) {
+                $db = $this->makeDropInDatabase([['3']], [$unreadable]);
+                $GLOBALS['wpdb'] = $db;
+                $this->assertFalse(OIDC_User_Index::get_linked_user_ids());
+                $this->assertSame(1, $db->colCalls);
+                $this->assertSame(1, $db->varCalls);
+            }
+
+            $GLOBALS['wpdb'] = $this->makeDropInDatabase([false], ['0']);
+            $this->assertFalse(OIDC_User_Index::get_linked_user_ids());
+            $this->assertSame(1, $GLOBALS['wpdb']->colCalls);
+            $this->assertSame(0, $GLOBALS['wpdb']->varCalls);
+
+            $sqlError = $this->makeDropInDatabase([[]], ['1'], 'server has gone away');
+            $GLOBALS['wpdb'] = $sqlError;
+            $this->assertFalse(OIDC_User_Index::get_linked_user_ids());
+            $this->assertSame(1, $sqlError->colCalls);
+            $this->assertSame(0, $sqlError->varCalls, 'An explicit SQL error must not trigger a count or retry');
+        } finally {
+            $GLOBALS['wpdb'] = $previous;
+        }
+    }
+
+    /**
+     * On drop-ins without last_error, bulk cleanup is trusted only when an
+     * independent count confirms zero rows remain, whatever delete_metadata returned.
+     *
+     * @dataProvider bulkCleanupVerificationProvider
+     */
+    public function testDeleteForAllUsersWithoutLastErrorVerifiesAbsence(bool $deleted, $remaining, bool $expected): void
+    {
+        $previousDb = $GLOBALS['wpdb'] ?? null;
+        $db = $this->makeDropInDatabase([], [$remaining]);
+        $GLOBALS['wpdb'] = $db;
+        $argsSeen = [];
+        Functions\when('delete_metadata')->alias(function (...$args) use (&$argsSeen, $deleted) {
+            $argsSeen[] = $args;
+            return $deleted;
+        });
+
+        try {
+            $this->assertSame($expected, OIDC_User_Index::delete_for_all_users('oidc_refresh_token'));
+            $this->assertSame([['user', 0, 'oidc_refresh_token', '', true]], $argsSeen);
+            $this->assertSame(1, $db->varCalls);
+        } finally {
+            $GLOBALS['wpdb'] = $previousDb;
+        }
+    }
+
+    /**
+     * Delete outcomes, remaining counts and expected results.
+     *
+     * @return array<string, array{bool, mixed, bool}>
+     */
+    public static function bulkCleanupVerificationProvider(): array
+    {
+        return [
+            'deleted true and absent' => [true, '0', true],
+            'deleted false and absent' => [false, 0, true],
+            'deleted true but rows remain' => [true, '4', false],
+            'deleted false and rows remain' => [false, 1, false],
+            'deleted true and count null' => [true, null, false],
+            'deleted false and count null' => [false, null, false],
+            'deleted true and count non-numeric' => [true, false, false],
+        ];
+    }
+
+    /**
+     * Normal wpdb installs trust last_error without extra count queries.
+     */
+    public function testDeleteForAllUsersPreservesNormalWpBehavior(): void
+    {
+        $previousDb = $GLOBALS['wpdb'] ?? null;
+        $db = $this->makeDropInDatabase([], ['99'], '');
+        $GLOBALS['wpdb'] = $db;
+        Functions\when('delete_metadata')->justReturn(false);
+
+        try {
+            $this->assertTrue(OIDC_User_Index::delete_for_all_users('oidc_refresh_token'));
+            $this->assertSame(0, $db->varCalls);
+
+            $db->last_error = 'deadlock';
+            Functions\when('delete_metadata')->justReturn(true);
+            $this->assertFalse(OIDC_User_Index::delete_for_all_users('oidc_refresh_token'));
+        } finally {
+            $GLOBALS['wpdb'] = $previousDb;
+        }
+    }
+
+    /**
      * Test find_user_by_sid_hash returns an indexed hit confirmed by the
      * legacy tracked hashes.
      */

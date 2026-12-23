@@ -62,13 +62,17 @@ if (!class_exists('WP_Session_Tokens')) {
             return array_values(self::$sessions[$this->user_id] ?? []);
         }
 
+        public static ?int $failed_destroy_user = null;
+
         /**
          * Record that all sessions for this user were destroyed.
          */
         public function destroy_all(): void
         {
             self::$destroyed_user_ids[] = $this->user_id;
-            unset(self::$sessions[$this->user_id]);
+            if (self::$failed_destroy_user !== $this->user_id) {
+                unset(self::$sessions[$this->user_id]);
+            }
         }
 
         /**
@@ -76,6 +80,7 @@ if (!class_exists('WP_Session_Tokens')) {
          */
         public static function reset(): void
         {
+            self::$failed_destroy_user = null;
             self::$destroyed_user_ids = [];
             self::$sessions = [];
         }

@@ -390,7 +390,13 @@ class OIDCTokenManagerTest extends OIDCTestCase
         });
 
         $this->manager->clear_tokens(123);
-        $this->assertTrue($this->manager->clear_all_tokens());
+        $previous = $GLOBALS['wpdb'] ?? null;
+        $GLOBALS['wpdb'] = new \wpdb();
+        try {
+            $this->assertTrue($this->manager->clear_all_tokens());
+        } finally {
+            $GLOBALS['wpdb'] = $previous;
+        }
 
         $this->assertSame($per_user, $for_all);
     }
