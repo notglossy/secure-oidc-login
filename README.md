@@ -224,8 +224,11 @@ Allows `@example.com`, any subdomain of `subsidiary.com`, and `@partner.org`.
 #### Behavior
 
 - **Empty configuration**: No filtering (all domains allowed)
+- **Every sign-in**: The gate applies to returning users already linked to an OIDC identity as well as to first-time account linking and creation
+- **Email required**: When at least one allowed domain is configured, a missing or empty email claim rejects sign-in
+- **Verification first**: With **Require Verified Email** enabled, the IdP must verify the email before the domain is checked; this also applies to already linked users
+- **Validation timing**: Email verification and domain checks run before any WordPress user lookup or creation
 - **Case-insensitive**: `Example.COM` and `example.com` are treated identically
-- **Validation timing**: Checked after email verification but before user lookup/creation
 - **Error message**: Users from blocked domains see: "Your email domain (blocked.com) is not authorized to access this site. Please contact your administrator."
 
 #### Security Considerations
@@ -234,6 +237,8 @@ Allows `@example.com`, any subdomain of `subsidiary.com`, and `@partner.org`.
 - Validation happens **server-side** and cannot be bypassed
 - Wildcards only work at the **subdomain level** (`*.example.com`), not TLD level (`example.*`)
 - Use the `SECURE_OIDC_ALLOWED_EMAIL_DOMAINS` environment variable to lock down domains in production without database access
+
+> **Warning:** Narrowing the allowed domains can immediately block users who are already linked, including administrators. Before changing the list, confirm that each administrator's current IdP email is present, verified when required, and in an allowed domain. Keep a tested emergency login path available before enabling or tightening this restriction.
 
 ### Using Environment Variables
 

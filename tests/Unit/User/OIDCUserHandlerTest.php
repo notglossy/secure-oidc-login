@@ -118,6 +118,167 @@ class OIDCUserHandlerTest extends OIDCTestCase
     }
 
     /**
+     * Linked users must pass the domain policy before subject lookup or writes.
+     *
+     * @dataProvider linkedUserDomainProvider
+     */
+    public function testLinkedUserDomainPolicy(string $allowedDomains, string $email, bool $accepted): void
+    {
+        Functions\when('get_option')->justReturn([
+            'create_users' => true,
+            'require_verified_email' => true,
+            'allowed_email_domains' => $allowedDomains,
+        ]);
+
+        $claims = $this->getSampleClaims();
+        $claims['email'] = $email;
+
+        if ($accepted) {
+            $this->fakeUserMeta([
+                42 => [
+                    'oidc_subject' => $claims['sub'],
+                    'oidc_issuer' => $claims['iss'],
+                ],
+            ]);
+        } else {
+            Functions\expect('get_users')->never();
+            Functions\expect('update_user_meta')->never();
+            Functions\expect('wp_update_user')->never();
+        }
+
+        $handler = new OIDC_User_Handler();
+        $result = $handler->get_or_create_user($claims);
+
+        if ($accepted) {
+            $this->assertInstanceOf(WP_User::class, $result);
+            $this->assertSame(42, $result->ID);
+        } else {
+            $this->assertInstanceOf(WP_Error::class, $result);
+            $this->assertSame('oidc_domain_not_allowed', $result->get_error_code());
+        }
+    }
+
+    /**
+     * @return array<string, array{string, string, bool}>
+     */
+    public static function linkedUserDomainProvider(): array
+    {
+        return [
+            'exact domain allowed' => ['example.com', 'user@example.com', true],
+            'exact domain blocked' => ['example.com', 'user@other.com', false],
+            'wildcard subdomain allowed' => ['*.example.com', 'user@sub.example.com', true],
+            'wildcard unrelated domain blocked' => ['*.example.com', 'user@other.com', false],
+        ];
+    }
+
+    /**
+     * A missing email cannot satisfy a configured domain allowlist.
+     */
+    public function testLinkedUserWithMissingEmailIsDeniedWhenDomainsConfigured(): void
+    {
+        Functions\when('get_option')->justReturn([
+            'create_users' => true,
+            'require_verified_email' => true,
+            'allowed_email_domains' => 'example.com',
+        ]);
+        Functions\expect('get_users')->never();
+        Functions\expect('update_user_meta')->never();
+        Functions\expect('wp_update_user')->never();
+
+        $claims = $this->getSampleClaims();
+        unset($claims['email']);
+
+        $handler = new OIDC_User_Handler();
+        $result = $handler->get_or_create_user($claims);
+
+        $this->assertInstanceOf(WP_Error::class, $result);
+        $this->assertSame('oidc_domain_not_allowed', $result->get_error_code());
+    }
+
+    /**
+     * Without a domain allowlist, existing linked users may still omit email.
+     */
+    public function testLinkedUserWithMissingEmailIsAllowedWithoutDomainAllowlist(): void
+    {
+        Functions\when('get_option')->justReturn([
+            'create_users' => true,
+            'require_verified_email' => true,
+            'allowed_email_domains' => '',
+        ]);
+
+        $claims = $this->getSampleClaims();
+        unset($claims['email']);
+        $this->fakeUserMeta([
+            42 => [
+                'oidc_subject' => $claims['sub'],
+                'oidc_issuer' => $claims['iss'],
+            ],
+        ]);
+
+        $handler = new OIDC_User_Handler();
+        $result = $handler->get_or_create_user($claims);
+
+        $this->assertInstanceOf(WP_User::class, $result);
+        $this->assertSame(42, $result->ID);
+    }
+
+    /**
+     * A configured domain allowlist requires verified email even for linked users.
+     *
+     * @dataProvider linkedUserVerifiedEmailProvider
+     */
+    public function testLinkedUserVerifiedEmailPolicy(bool $required, bool $allowlistConfigured, bool $allowed): void
+    {
+        Functions\when('get_option')->justReturn([
+            'create_users' => true,
+            'require_verified_email' => $required,
+            'allowed_email_domains' => $allowlistConfigured ? 'example.com' : '',
+        ]);
+
+        $claims = $this->getSampleClaims();
+        $claims['email_verified'] = false;
+
+        if ($allowed) {
+            $this->fakeUserMeta([
+                42 => [
+                    'oidc_subject' => $claims['sub'],
+                    'oidc_issuer' => $claims['iss'],
+                ],
+            ]);
+        } else {
+            Functions\expect('get_users')->never();
+            Functions\expect('get_user_by')->never();
+            Functions\expect('update_user_meta')->never();
+            Functions\expect('wp_update_user')->never();
+        }
+
+        $handler = new OIDC_User_Handler();
+        $result = $handler->get_or_create_user($claims);
+
+        if ($allowed) {
+            $this->assertInstanceOf(WP_User::class, $result);
+            $this->assertSame(42, $result->ID);
+        } else {
+            $this->assertInstanceOf(WP_Error::class, $result);
+            $this->assertSame('oidc_error', $result->get_error_code());
+            $this->assertStringContainsString('email address not verified', $result->get_error_message());
+        }
+    }
+
+    /**
+     * @return array<string, array{bool, bool, bool}>
+     */
+    public static function linkedUserVerifiedEmailProvider(): array
+    {
+        return [
+            'allowlist configured and verification required' => [true, true, false],
+            'allowlist configured and verification disabled' => [false, true, true],
+            'no allowlist and verification required' => [true, false, true],
+            'no allowlist and verification disabled' => [false, false, true],
+        ];
+    }
+
+    /**
      * Test get_or_create_user returns error when user creation disabled and user not found.
      */
     public function testGetOrCreateUserReturnsErrorWhenCreationDisabled(): void
@@ -766,8 +927,13 @@ class OIDCUserHandlerTest extends OIDCTestCase
      */
     public function testLinkWithoutIssuerIsBoundOnLogin(): void
     {
+        Functions\when('get_option')->justReturn([
+            'create_users' => true,
+            'require_verified_email' => true,
+            'allowed_email_domains' => 'example.com',
+        ]);
         $meta = $this->fakeUserMeta([7 => ['oidc_subject' => '1001']]);
-        $claims = ['sub' => '1001', 'iss' => 'https://idp.example.com', 'email' => 'alice@example.com'];
+        $claims = ['sub' => '1001', 'iss' => 'https://idp.example.com', 'email' => 'alice@example.com', 'email_verified' => true];
 
         $user = $this->handler->get_or_create_user($claims, ['sub' => '1001', 'iss' => 'https://evil.example.com']);
 

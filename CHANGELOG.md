@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 - Direct discovery requests, manually entered authorization, token, userinfo and end session endpoints, the JWKS URI and the issuer now require HTTPS. If a provider URL or client credential fails validation, the plugin keeps the previous provider URLs, credentials and discovery metadata together and saves unrelated valid settings.
+- Allowed Email Domains is now enforced on every sign-in, including for users already linked to an OIDC identity, before any WordPress user lookup or creation. A configured allowlist rejects missing email claims, and Require Verified Email still runs first when enabled. Review the list before narrowing it: linked administrators outside the allowed domains will also be blocked.
 - Environment overrides now take effect at runtime for every displayed setting except Default Role and Refresh Buffer, including Disable Native Login and Require Verified Email. Overridden non-credential database settings remain preserved on save; environment-controlled client credentials are cleared from storage.
 
 ### Upgrade notes

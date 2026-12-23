@@ -88,6 +88,41 @@ class OIDC_User_Handler {
 			return new WP_Error( 'oidc_error', __( 'Missing subject claim in token.', 'secure-oidc-login' ) );
 		}
 
+		$email = $this->get_claim_value( $claims, 'email_claim', 'email' );
+
+		// A configured allowlist also rejects a missing email because its domain
+		// cannot be checked. With no allowlist, linked users may omit email as before.
+		if ( ! $this->is_email_domain_allowed( $email ) ) {
+			// SECURITY: Log domain filtering rejections for security auditing
+			$domain  = substr( $email, strpos( $email, '@' ) + 1 );
+			$log_msg = sprintf(
+				'OIDC authentication blocked: email domain not allowed (email: %s, domain: %s, subject: %s)',
+				$email,
+				$domain,
+				$subject
+			);
+			error_log( '[Secure OIDC Login] ' . $log_msg );
+
+			return new WP_Error(
+				'oidc_domain_not_allowed',
+				sprintf(
+					/* translators: %s: email domain */
+					__( 'Your email domain (%s) is not authorized to access this site. Please contact your administrator.', 'secure-oidc-login' ),
+					esc_html( $domain )
+				)
+			);
+		}
+
+		// A domain allowlist requires verified email even for linked users, before
+		// subject lookup or writes. Without one, linked users may use unverified or
+		// missing email; verification still protects email-based linking and creation.
+		if ( '' !== trim( $this->get_setting( 'allowed_email_domains' ) ) ) {
+			$verification_error = $this->get_email_verification_error( $claims );
+			if ( null !== $verification_error ) {
+				return $verification_error;
+			}
+		}
+
 		// Step 1: Try to find user by their OIDC subject identifier (stored in oidc_subject user meta)
 		// This is the most reliable lookup method as 'sub' is unique and immutable at its issuer
 		$user = OIDC_User_Index::find_user_by_subject( $subject, $issuer );
@@ -100,57 +135,16 @@ class OIDC_User_Handler {
 			return $user;
 		}
 
+		if ( ! empty( $email ) ) {
+			$verification_error = $this->get_email_verification_error( $claims );
+			if ( null !== $verification_error ) {
+				return $verification_error;
+			}
+		}
+
 		// Step 2: Try to find and link existing WordPress user by email address
 		// This allows existing WordPress users to seamlessly link to OIDC authentication
-		$email = $this->get_claim_value( $claims, 'email_claim', 'email' );
-
 		if ( ! empty( $email ) ) {
-			// SECURITY: Check if email verification is required before linking accounts
-			$require_verified_email = Secure_OIDC_Login::get_bool_setting( 'require_verified_email', $this->options, true );
-
-			if ( $require_verified_email ) {
-				// SECURITY: Verify email_verified claim to prevent account takeover attacks.
-				// Threat model: An attacker registers a malicious IdP account using a victim's
-				// email address (without verifying it). If we link accounts based on unverified
-				// emails, the attacker gains access to the victim's WordPress account.
-				// Defense: Require email_verified=true from the IdP before account linking.
-				// NOTE: Some major IdP providers (e.g., certain configurations) may not verify
-				// emails by default. Check your IdP's email verification settings.
-				// Flexible validation: accepts boolean true, string "true"/"1", or integer 1
-				$email_verified = $this->is_email_verified( $claims );
-
-				if ( ! $email_verified ) {
-					// SECURITY WARNING: If this check is disabled, account takeover is possible
-					// through unverified email addresses at the IdP
-					return new WP_Error(
-						'oidc_error',
-						__( 'Cannot link account: email address not verified by identity provider.', 'secure-oidc-login' )
-					);
-				}
-			}
-
-			// Check if email domain is allowed
-			if ( ! $this->is_email_domain_allowed( $email ) ) {
-				// SECURITY: Log domain filtering rejections for security auditing
-				$domain  = substr( $email, strpos( $email, '@' ) + 1 );
-				$log_msg = sprintf(
-					'OIDC authentication blocked: email domain not allowed (email: %s, domain: %s, subject: %s)',
-					$email,
-					$domain,
-					$subject
-				);
-				error_log( '[Secure OIDC Login] ' . $log_msg );
-
-				return new WP_Error(
-					'oidc_domain_not_allowed',
-					sprintf(
-						/* translators: %s: email domain */
-						__( 'Your email domain (%s) is not authorized to access this site. Please contact your administrator.', 'secure-oidc-login' ),
-						esc_html( $domain )
-					)
-				);
-			}
-
 			$user = get_user_by( 'email', $email );
 
 			// SECURITY: The database matches emails with a collation that also ignores
@@ -529,6 +523,24 @@ class OIDC_User_Handler {
 		}
 
 		return $role;
+	}
+
+	/**
+	 * Return an error when required email verification is absent.
+	 *
+	 * @param array<string, mixed> $claims The OIDC claims array.
+	 * @return WP_Error|null Verification error, or null when accepted.
+	 */
+	private function get_email_verification_error( array $claims ): ?WP_Error {
+		if ( ! Secure_OIDC_Login::get_bool_setting( 'require_verified_email', $this->options, true )
+			|| $this->is_email_verified( $claims ) ) {
+			return null;
+		}
+
+		return new WP_Error(
+			'oidc_error',
+			__( 'Cannot link account: email address not verified by identity provider.', 'secure-oidc-login' )
+		);
 	}
 
 	/**
