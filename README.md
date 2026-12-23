@@ -18,7 +18,7 @@ A secure OpenID Connect (OIDC) authentication plugin for WordPress that allows u
 - **Email Domain Filtering**: Restrict authentication to specific email domains for multi-tenant scenarios
 - **Single Logout**: Optional logout from IdP when logging out of WordPress
 - **Secure by Default**: Uses state parameter for CSRF protection and validates all tokens
-- **Rate Limiting**: IP-based rate limiting protects against brute force and DoS attacks
+- **Rate Limiting**: Limits login starts, callbacks and discovery requests by IP address
 - **SSRF Protection**: All HTTP requests use WordPress's safe remote functions to prevent server-side request forgery
 
 ## Requirements
@@ -154,7 +154,7 @@ If a provider URL or client credential fails validation when you save, the setti
 
 ### Back-Channel Logout
 
-When enabled, the IdP can terminate WordPress sessions directly (server-to-server) the moment the user's IdP session ends — logout at the IdP, an admin-forced logout, or a session timeout. Without it, WordPress sessions survive until the auth cookie expires.
+When enabled, the IdP can terminate WordPress sessions directly (server-to-server) when the user's IdP session ends, without waiting for a token refresh or cookie expiry. Invalid requests from the same IP do not block a valid logout.
 
 The endpoint validates the signed logout token per OIDC Back-Channel Logout 1.0 §2.6 (signature against the JWKS, `iss`, `aud`, `events`, `sub`/`sid`, no `nonce`) with single-use `jti` replay protection, then destroys all WordPress sessions for the matched user and clears their stored tokens.
 
@@ -308,11 +308,13 @@ Every displayed setting can be overridden at runtime except **Default Role** and
 |----------|---------|
 | `SECURE_OIDC_RATE_LIMIT_ATTEMPTS` | Maximum attempts per window (1–100, default: 10) |
 | `SECURE_OIDC_RATE_LIMIT_WINDOW` | Rate-limit window in seconds (60–3600, default: 300) |
-| `SECURE_OIDC_RATE_LIMIT_LOCKOUT` | Lockout in seconds (60–86400, default: 900) |
+| `SECURE_OIDC_RATE_LIMIT_LOCKOUT` | Callback and discovery lockout in seconds (60–86400, default: 900); does not apply to login starts |
 | `SECURE_OIDC_JWT_LEEWAY` | JWT clock-skew tolerance in seconds (1–600, default: 15) |
 | `SECURE_OIDC_HTTP_TIMEOUT` | Timeout for IdP HTTP requests in seconds (5–30, default: 10) |
 | `SECURE_OIDC_STATE_TTL` | State/nonce expiration in seconds (60–600, default: 300) |
 | `SECURE_OIDC_TRUST_PROXY_HEADERS` | Use a trusted proxy's client IP header for rate limiting (default: false) |
+| `SECURE_OIDC_PROXY_HEADER` | One trusted header: `X-Forwarded-For` (default), `X-Real-IP` or `Client-IP` |
+| `SECURE_OIDC_TRUSTED_PROXY_COUNT` | Position from the right in `X-Forwarded-For` (default: 1, the rightmost address) |
 | `SECURE_OIDC_ALLOW_UNSAFE` | Permit storing client credentials in the database (disabled by default) |
 | `SECURE_OIDC_ALLOW_INSECURE_DISCOVERY` | Permit HTTP for discovery (including direct requests), manually entered endpoints, JWKS URI and issuer for isolated testing only (default: false) |
 | `SECURE_OIDC_ENABLE_EMERGENCY_BYPASS` | Enable the `?native=1` emergency native-login bypass (disabled by default) |
@@ -386,63 +388,61 @@ When environment variables are set:
 
 ### Rate Limiting
 
-The plugin includes built-in rate limiting to protect against brute force attacks and denial of service. Rate limiting is enabled by default with sensible limits.
+Rate limits apply per IP address. People using the same office network, VPN or proxy may share a limit.
 
 #### Default Configuration
 
 | Setting | Default | Description |
 |---------|---------|-------------|
-| Attempts | 10 | Maximum login/callback attempts before lockout |
-| Window | 5 minutes | Time window for counting attempts |
-| Lockout | 15 minutes | Duration of lockout after exceeding limit |
+| Attempts | 10 | Maximum attempts per window |
+| Window | 5 minutes | Fixed window starting with the first counted request |
+| Lockout | 15 minutes | Additional block for callbacks and discovery only |
 
 #### Customizing Rate Limits
 
 Configure via environment variables:
 
 ```bash
-# Allow 5 attempts per 2 minutes, with 30-minute lockout
+# Allow 5 attempts per 2 minutes; lock out callbacks and discovery for 30 minutes
 export SECURE_OIDC_RATE_LIMIT_ATTEMPTS=5
 export SECURE_OIDC_RATE_LIMIT_WINDOW=120
 export SECURE_OIDC_RATE_LIMIT_LOCKOUT=1800
 ```
 
-#### Rate Limited Endpoints
+#### How Requests Count
 
-- **Login initiation** (`?oidc_login=1`) - Prevents state exhaustion attacks
-- **Callback handler** (`?oidc_callback=1`) - Prevents callback flooding
-- **Discovery REST endpoint** (`/wp-json/secure-oidc-login/v1/discover`) - Prevents endpoint abuse
-
-Rate limits are tracked per IP address and automatically clear on successful authentication.
+- **Login initiation** (`?oidc_login=1`): Excess starts are blocked only until the current window ends. There is no additional lockout.
+- **Callback** (`?oidc_callback=1`): Only callbacks with a valid `state` and matching browser cookie count. The check happens before token exchange, so attempts with a bad authorization code still count.
+- **Discovery** (`/wp-json/secure-oidc-login/v1/discover`): Excess requests trigger the configured lockout.
+- **Back-channel logout**: A valid logout token is processed even after repeated invalid tokens from the same IP.
 
 ### Reverse Proxy / Load Balancer Configuration
 
-If your WordPress site runs behind a reverse proxy (nginx, CloudFlare, AWS ALB, etc.), you need to enable proxy header trust so rate limiting uses the correct client IP:
+By default, rate limiting uses the address that connects to WordPress. Enable header trust only if requests can reach WordPress **only through trusted proxies**. Otherwise clients can supply their own address and bypass the limit.
+
+**Upgrading with header trust enabled:** The plugin now reads one header, not the first available header. Check which header your proxy writes and how many trusted proxies append addresses. Sites with multiple proxies or only `X-Real-IP` or `Client-IP` must adjust the settings below or visitors may share one limit.
+
+Set these options as `wp-config.php` constants or environment variables. For example, with two trusted proxies that each append the address they received the request from:
 
 ```php
 // wp-config.php
 define( 'SECURE_OIDC_TRUST_PROXY_HEADERS', true );
+define( 'SECURE_OIDC_PROXY_HEADER', 'X-Forwarded-For' );
+define( 'SECURE_OIDC_TRUSTED_PROXY_COUNT', 2 );
 ```
 
-Or via environment variable:
+Or equivalently:
 
 ```bash
 SECURE_OIDC_TRUST_PROXY_HEADERS=true
+SECURE_OIDC_PROXY_HEADER=X-Forwarded-For
+SECURE_OIDC_TRUSTED_PROXY_COUNT=2
 ```
 
-When enabled, the plugin checks these headers in order:
-1. `X-Real-IP`
-2. `X-Forwarded-For` (first IP in the list)
-3. `Client-IP`
+- **`X-Forwarded-For` (default):** Count from the right. `SECURE_OIDC_TRUSTED_PROXY_COUNT=1` (default) selects the rightmost address. For `client, proxy1` behind two appending proxies, `2` selects `client`. Count only trusted entries; counting too far left can select an address supplied by the visitor.
+- **`X-Real-IP` or `Client-IP`:** Set `SECURE_OIDC_PROXY_HEADER` to the exact header your proxy writes. The proxy **must overwrite** any incoming value with the verified client IP on every request. The proxy count does not apply to these single-address headers.
 
-**Security Warning:** Only enable this if your server is actually behind a trusted proxy. These headers can be spoofed by attackers if requests reach your server directly.
-
-#### Important Security Considerations
-
-- **Verify your proxy configuration**: Ensure your reverse proxy is stripping or overwriting client-provided `X-Forwarded-For` headers before adding the real client IP
-- **Disable in development**: Leave `SECURE_OIDC_TRUST_PROXY_HEADERS` undefined (defaults to false) for local development
-- **Spoofing risk**: If clients can connect directly to your WordPress server (bypassing the proxy), attackers can spoof these headers to bypass rate limiting
-- **Testing**: After enabling, verify rate limiting works correctly by testing with multiple IPs behind your proxy
+After changing the settings, check that clients with different IP addresses no longer share a limit.
 
 ## Provider-Specific Configuration
 
@@ -544,7 +544,7 @@ This does not sign the user out. To do that as well, run `wp user session destro
 - **Email verification** is required by default before linking/creating accounts - disable only for trusted IdPs
 - Client secrets are stored in the WordPress database (consider using environment variables for sensitive deployments)
 - Environment variables can be used to keep credentials out of the database entirely
-- **Rate limiting** protects all authentication endpoints against brute force and DoS attacks
+- **Rate limiting** applies to login starts, browser-bound callbacks and discovery, not valid back-channel logouts
 - **SSRF protection** via `wp_safe_remote_get/post` blocks requests to internal IPs and non-standard ports
 - For intranet identity providers, use the `http_request_host_is_external` WordPress filter
 - **Object-cache note:** rate limiting uses transients, which a persistent object cache (memcached, some Redis configs) may evict under memory pressure before their expiry. On cache-backed sites, rate limiting is best-effort — signature verification, nonce binding, and PKCE do not depend on it. The back-channel logout jti replay cache is stored as database options and is not affected by cache eviction.
@@ -563,7 +563,7 @@ This does not sign the user out. To do that as well, run `wp user session destro
 
 5. **Login button not appearing**: Ensure Client ID and Authorization Endpoint are configured.
 
-6. **"Too many login attempts"**: You've been rate limited. Wait for the lockout period to expire (default: 15 minutes) or adjust rate limit settings via environment variables.
+6. **"Too many login attempts"**: For login starts, wait until the current window ends (at most 5 minutes by default). Callback lockouts last 15 minutes by default. If unrelated visitors share a limit, check your [proxy settings](#reverse-proxy--load-balancer-configuration).
 
 7. **"Discovery URL was blocked for security reasons"**: The IdP URL points to a private IP or uses a non-standard port. For intranet IdPs, add a filter:
    ```php

@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Direct discovery requests, manually entered authorization, token, userinfo and end session endpoints, the JWKS URI and the issuer now require HTTPS. If a provider URL or client credential fails validation, the plugin keeps the previous provider URLs, credentials and discovery metadata together and saves unrelated valid settings.
 - Allowed Email Domains is now enforced on every sign-in, including for users already linked to an OIDC identity, before any WordPress user lookup or creation. A configured allowlist rejects missing email claims, and Require Verified Email still runs first when enabled. Review the list before narrowing it: linked administrators outside the allowed domains will also be blocked.
 - Environment overrides now take effect at runtime for every displayed setting except Default Role and Refresh Buffer, including Disable Native Login and Require Verified Email. Overridden non-credential database settings remain preserved on save; environment-controlled client credentials are cleared from storage.
+- Login starts are limited only until the fixed window ends, without an extra lockout. Callbacks count only after state and browser cookie validation, including attempts with bad authorization codes. Invalid back-channel logout requests no longer block valid logouts from the same IP.
+- Trusted proxy mode now reads one configured header and counts `X-Forwarded-For` addresses from the right.
 
 ### Fixed
 - An unknown `kid` or invalid signature now triggers one verification retry with fresh keys when the cooldown allows. All JWKS fetches share a site-wide 60-second cooldown, including requests with an empty cache and failed fetches. Cached keys remain usable during the cooldown.
@@ -23,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Before upgrading, check that your provider includes a matching `kid` in ID tokens and, if enabled, back-channel logout tokens. If it is missing, configure the provider to include it or contact your provider before upgrading. Verify another way to sign in as an administrator. See [JWKS Caching and Key Rotation](README.md#jwks-caching-and-key-rotation).
 - Before changing the issuer, even from HTTP to HTTPS, verify another way to sign in as an administrator. Follow [Changing Identity Provider](README.md#changing-identity-provider) to reset identity links **before** saving the new issuer or activating a changed `SECURE_OIDC_ISSUER`. The override takes effect immediately, without a settings save.
 - Replace HTTP endpoints and issuer URLs with HTTPS. Existing stored and environment-provided HTTP values trigger an admin warning but do not block login. `SECURE_OIDC_ALLOW_INSECURE_DISCOVERY=true` permits HTTP for discovery (including direct requests) and manual configuration only for isolated testing.
+- If `SECURE_OIDC_TRUST_PROXY_HEADERS` is enabled, check your proxy chain. `SECURE_OIDC_PROXY_HEADER` defaults to `X-Forwarded-For`; set `SECURE_OIDC_TRUSTED_PROXY_COUNT` to the number of trusted proxies appending addresses (default: 1). For `X-Real-IP` or `Client-IP`, explicitly select that header and make the proxy overwrite it. Both settings accept `wp-config.php` constants or environment variables.
 
 ## [1.5.0] - 2026-12-23
 

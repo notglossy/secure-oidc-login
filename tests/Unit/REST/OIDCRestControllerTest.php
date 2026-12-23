@@ -1248,33 +1248,54 @@ class OIDCRestControllerTest extends OIDCTestCase
     }
 
     /**
-     * Test backchannel_logout returns 400 when rate limited.
-     *
-     * 400 rather than 429 keeps the response within the status codes defined by
-     * OIDC Back-Channel Logout 1.0 Section 2.8.
+     * Junk from a shared proxy must not prevent the IdP from revoking sessions.
      */
-    public function testBackchannelLogoutReturns400WhenRateLimited(): void
+    public function testBackchannelLogoutAcceptsValidTokenAfterJunkFromSameIp(): void
     {
         Functions\when('get_option')->justReturn(['enable_backchannel_logout' => true]);
 
-        // Rate limiter reads its state from transients; simulate an active lockout
-        Functions\when('get_transient')->alias(static function ($key) {
-            return str_contains((string) $key, 'lockout') ? time() + 60 : false;
+        $transients = [];
+        Functions\when('get_transient')->alias(static function ($key) use (&$transients) {
+            return $transients[$key] ?? false;
+        });
+        Functions\when('set_transient')->alias(static function ($key, $value) use (&$transients) {
+            $transients[$key] = $value;
+            return true;
+        });
+        Functions\when('delete_transient')->alias(static function ($key) use (&$transients) {
+            unset($transients[$key]);
+            return true;
         });
 
-        [$controller, $request] = $this->buildBackchannelScenario(null, 'any.logout.token');
+        $server = $_SERVER;
+        $_SERVER['REMOTE_ADDR'] = '203.0.113.45';
+        try {
+            for ($i = 0; $i < 12; ++$i) {
+                [$controller, $request] = $this->buildBackchannelScenario(
+                    new WP_Error('oidc_error', 'Invalid logout token signature.'),
+                    "forged.logout.token$i"
+                );
+                $result = $controller->backchannel_logout($request);
+                $this->assertSame(400, $result->get_status());
+                $this->assertSame(['error' => 'invalid_request'], $result->get_data());
+                $this->assertSame('no-store', $result->get_headers()['Cache-Control'] ?? null);
+            }
 
-        $result = $controller->backchannel_logout($request);
-
-        $this->assertSame(400, $result->get_status());
+            $this->assertSame(0, (new \OIDC_Rate_Limiter())->get_remaining_attempts('backchannel_logout'));
+            [$controller, $request] = $this->buildBackchannelScenario(true, 'valid.logout.token');
+            $result = $controller->backchannel_logout($request);
+            $this->assertSame(200, $result->get_status());
+            $this->assertSame('no-store', $result->get_headers()['Cache-Control'] ?? null);
+        } finally {
+            $_SERVER = $server;
+        }
     }
 
     /**
      * Test a successfully validated logout token does not count toward the rate limit.
      *
-     * Regression test for issue #72: an IdP performing bulk revocation sends many
-     * valid tokens from one IP; counting them would lock out legitimate traffic and
-     * leave sessions alive past IdP revocation. Only invalid tokens may accumulate.
+     * Regression test for issue #72: bulk revocations from one IdP should
+     * not inflate the invalid-attempt count.
      */
     public function testBackchannelLogoutSuccessDoesNotRecordAttempt(): void
     {
@@ -1352,8 +1373,7 @@ class OIDCRestControllerTest extends OIDCTestCase
     /**
      * Test a JWKS infrastructure failure does not count toward the rate limit.
      *
-     * A JWKS fetch failure is not attacker-controlled; counting it would lock out
-     * valid revocations during a provider outage and leave sessions alive.
+     * A provider outage is not evidence of an invalid logout token.
      */
     public function testBackchannelLogoutJwksFailureDoesNotRecordAttempt(): void
     {
