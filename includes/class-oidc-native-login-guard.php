@@ -4,6 +4,7 @@ declare(strict_types=1);
  * Decides which logins may proceed when native login is disabled.
  *
  * @package Secure_OIDC_Login
+ * @since 1.5.0
  */
 
 // Prevent direct file access
