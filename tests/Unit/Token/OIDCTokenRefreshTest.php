@@ -2388,4 +2388,84 @@ class OIDCTokenRefreshTest extends OIDCTestCase
 
         $this->refresh->run_deferred_refresh();
     }
+
+    /**
+     * Automatic refreshes must re-check token state after invalidating cached
+     * user metadata: stale metadata before wp_cache_delete() must neither
+     * replay a rotated refresh token nor revoke sessions for removed tokens.
+     *
+     * @dataProvider staleMetadataRecheckProvider
+     */
+    public function testAsyncRecheckAfterCacheInvalidation(bool $deferred, bool $removed): void
+    {
+        $user_id = 123;
+        $cache_cleared = false;
+        $cache_deletes = 0;
+        WP_Session_Tokens::$sessions = [$user_id => [['login' => 10]]];
+
+        Functions\when('get_option')->justReturn([
+            'enable_auto_token_refresh' => true,
+            'token_refresh_buffer' => 300,
+        ]);
+        Functions\when('wp_cache_delete')->alias(
+            function ($key, $group) use ($user_id, &$cache_cleared, &$cache_deletes): bool {
+                \PHPUnit\Framework\Assert::assertSame($user_id, $key);
+                \PHPUnit\Framework\Assert::assertSame('user_meta', $group);
+                $cache_deletes++;
+                $cache_cleared = true;
+                return true;
+            }
+        );
+
+        // Pre-checks run against stale cached metadata; the under-lock
+        // recheck runs after wp_cache_delete() and observes fresh state.
+        $this->token_manager->shouldReceive('has_refresh_token')
+            ->with($user_id)
+            ->times($deferred ? 3 : 2)
+            ->andReturnUsing(function () use (&$cache_cleared, $removed): bool {
+                return $removed ? ! $cache_cleared : true;
+            });
+        $expiry_checks = $deferred ? ( $removed ? 2 : 3 ) : ( $removed ? 1 : 2 );
+        $this->token_manager->shouldReceive('is_token_expired')
+            ->with($user_id, 300)
+            ->times($expiry_checks)
+            ->andReturnUsing(function () use (&$cache_cleared): bool {
+                return ! $cache_cleared;
+            });
+        $this->token_manager->shouldReceive('is_token_expired')
+            ->with($user_id, 0)
+            ->once()
+            ->andReturn(! $deferred);
+
+        $this->token_manager->shouldNotReceive('get_refresh_token');
+        $this->token_manager->shouldNotReceive('clear_tokens');
+        $this->client->shouldNotReceive('refresh_token');
+
+        if ($deferred) {
+            Actions\expectAdded('shutdown')->once();
+        }
+
+        $this->assertTrue($this->refresh->maybe_refresh_async($user_id));
+        $this->assertSame(! $deferred, $cache_cleared);
+
+        if ($deferred) {
+            $this->refresh->run_deferred_refresh();
+        }
+
+        $this->assertTrue($cache_cleared);
+        $this->assertSame(1, $cache_deletes);
+        $this->assertSame([], $GLOBALS['wpdb']->locks);
+        $this->assertSame([], WP_Session_Tokens::$destroyed_user_ids);
+        $this->assertCount(1, WP_Session_Tokens::get_instance($user_id)->get_all());
+    }
+
+    public static function staleMetadataRecheckProvider(): array
+    {
+        return [
+            'inline concurrent rotation' => [false, false],
+            'inline concurrent token removal' => [false, true],
+            'shutdown concurrent rotation' => [true, false],
+            'shutdown concurrent token removal' => [true, true],
+        ];
+    }
 }
