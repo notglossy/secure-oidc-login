@@ -95,3 +95,4 @@ require_once dirname(__DIR__) . '/includes/class-oidc-rate-limiter.php';
 require_once dirname(__DIR__) . '/includes/class-oidc-token-manager.php';
 require_once dirname(__DIR__) . '/includes/class-oidc-token-refresh.php';
 require_once dirname(__DIR__) . '/includes/class-oidc-backchannel-logout.php';
+require_once dirname(__DIR__) . '/includes/class-oidc-native-login-guard.php';

@@ -66,6 +66,7 @@ require_once SECURE_OIDC_LOGIN_PLUGIN_DIR . 'includes/class-oidc-rate-limiter.ph
 require_once SECURE_OIDC_LOGIN_PLUGIN_DIR . 'includes/class-oidc-token-manager.php';
 require_once SECURE_OIDC_LOGIN_PLUGIN_DIR . 'includes/class-oidc-token-refresh.php';
 require_once SECURE_OIDC_LOGIN_PLUGIN_DIR . 'includes/class-oidc-backchannel-logout.php';
+require_once SECURE_OIDC_LOGIN_PLUGIN_DIR . 'includes/class-oidc-native-login-guard.php';
 
 /**
  * Main plugin class implementing OpenID Connect authentication for WordPress.
@@ -115,6 +116,9 @@ class Secure_OIDC_Login {
 
 	/** @var OIDC_Token_Refresh Handles automatic token refresh */
 	private $token_refresh;
+
+	/** @var OIDC_Native_Login_Guard Decides which password logins may proceed */
+	private $native_login_guard;
 
 	/**
 	 * Get the singleton instance.
@@ -174,6 +178,8 @@ class Secure_OIDC_Login {
 		$this->token_manager = new OIDC_Token_Manager();
 		$this->token_refresh = new OIDC_Token_Refresh( $this->client, $this->token_manager );
 
+		$this->native_login_guard = new OIDC_Native_Login_Guard();
+
 		add_action( 'init', array( $this, 'init' ) );
 		add_action( 'init', array( $this, 'maybe_refresh_tokens' ), 20 );
 		add_action( 'rest_api_init', array( $this, 'register_rest_routes' ) );
@@ -181,6 +187,7 @@ class Secure_OIDC_Login {
 		add_action( 'login_form', array( $this, 'add_emergency_bypass_field' ) );
 		add_action( 'wp_logout', array( $this, 'handle_logout' ), 10, 1 );
 		add_action( 'login_head', array( $this, 'hide_native_login_form' ) );
+		add_action( 'application_password_did_authenticate', array( $this->native_login_guard, 'record_application_password' ) );
 		add_filter( 'authenticate', array( $this, 'block_native_authentication' ), 30, 3 );
 		add_filter( 'login_errors', array( $this, 'display_login_errors' ) );
 
@@ -383,13 +390,10 @@ class Secure_OIDC_Login {
 	/**
 	 * Block native username/password authentication when OIDC-only mode is enabled.
 	 *
-	 * Filters the authenticate process to prevent interactive password-based
-	 * login (wp-login.php form) unless emergency bypass is active.
-	 * Application-password requests (REST / XML-RPC, detected via the same
-	 * application_password_is_api_request check WordPress uses) are preserved
-	 * so API clients, mobile apps and Jetpack-style integrations keep working.
-	 * Prior WP_Error results are also preserved to avoid masking the real
-	 * failure reason.
+	 * Applies to every password login, including XML-RPC, unless emergency
+	 * bypass is active or OIDC is not configured. Application passwords are let
+	 * through so API clients, mobile apps and Jetpack-style integrations keep
+	 * working; see OIDC_Native_Login_Guard for how they are recognized.
 	 *
 	 * @param WP_User|WP_Error|null $user     User object or error.
 	 * @param string                $username Username or email.
@@ -397,19 +401,6 @@ class Secure_OIDC_Login {
 	 * @return WP_User|WP_Error|null User object or error.
 	 */
 	public function block_native_authentication( $user, $username, $password ): WP_User|WP_Error|null {
-		if ( $user instanceof WP_Error ) {
-			return $user;
-		}
-
-		if ( $user instanceof WP_User ) {
-			$is_api_request = ( defined( 'XMLRPC_REQUEST' ) && XMLRPC_REQUEST ) || ( defined( 'REST_REQUEST' ) && REST_REQUEST );
-			/** This filter is documented in wp-includes/user.php */
-			$is_api_request = (bool) apply_filters( 'application_password_is_api_request', $is_api_request );
-			if ( $is_api_request ) {
-				return $user;
-			}
-		}
-
 		if ( empty( $username ) || empty( $password ) ) {
 			return $user;
 		}
@@ -431,10 +422,7 @@ class Secure_OIDC_Login {
 			return $user;
 		}
 
-		return new WP_Error(
-			'oidc_native_login_disabled',
-			__( '<strong>ERROR</strong>: Username/password authentication is disabled. Please use the Single Sign-On button above.', 'secure-oidc-login' )
-		);
+		return $this->native_login_guard->authorize( $user );
 	}
 
 	/**
