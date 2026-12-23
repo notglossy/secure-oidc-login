@@ -141,7 +141,7 @@ class OIDC_Token_Refresh {
 		}
 
 		// Token needs refresh
-		return $this->refresh( $user_id );
+		return $this->perform_refresh( $user_id, true );
 	}
 
 	/**
@@ -177,12 +177,29 @@ class OIDC_Token_Refresh {
 		}
 
 		if ( $this->token_manager->is_token_expired( $user_id, 0 ) ) {
-			return $this->refresh( $user_id );
+			return $this->perform_refresh( $user_id, true );
 		}
 
 		$this->schedule_deferred_refresh( $user_id );
 
 		return true;
+	}
+
+	/**
+	 * Re-check whether an automatic refresh is still needed under the lock.
+	 *
+	 * Called after the user_meta cache has been invalidated so token state
+	 * reflects any concurrent refresh rather than stale cached metadata.
+	 *
+	 * @param int $user_id The WordPress user ID.
+	 * @return bool True when the user still has a refresh token expiring within the buffer.
+	 */
+	private function still_needs_refresh( int $user_id ): bool {
+		if ( ! $this->token_manager->has_refresh_token( $user_id ) ) {
+			return false;
+		}
+
+		return $this->token_manager->is_token_expired( $user_id, $this->get_refresh_buffer() );
 	}
 
 	/**
@@ -245,21 +262,101 @@ class OIDC_Token_Refresh {
 	 * @return true|WP_Error True on success, WP_Error on failure.
 	 */
 	public function refresh( int $user_id ): bool|WP_Error {
+		return $this->perform_refresh( $user_id, false );
+	}
+
+	/**
+	 * Run a token refresh under the per-user lock.
+	 *
+	 * @param int  $user_id   The WordPress user ID.
+	 * @param bool $automatic Whether this is an automatic refresh that must re-check token state.
+	 * @return bool|WP_Error True on success, WP_Error on failure.
+	 */
+	private function perform_refresh( int $user_id, bool $automatic ): bool|WP_Error {
+		global $wpdb;
 		// CONCURRENCY: Serialize refreshes per user. Parallel requests (multiple tabs,
 		// asset requests) would otherwise race: one request replays the old refresh
 		// token after another has rotated it, which rotation-enforcing IdPs treat as
 		// token reuse and may revoke the whole token family, logging the user out.
 		$acquired_at = $this->acquire_refresh_lock( $user_id );
 		if ( null === $acquired_at ) {
-			// A recent failure can straddle the deadline. Never extend grace
-			// until the next retry just because the lock is still held.
-			return $this->enforce_session_limit( $user_id, true );
+			// Only an apparently overdue token may need deadline enforcement.
+			$expires_at = $this->token_manager->get_expiration_time( $user_id );
+			if (
+				null === $expires_at
+				|| $expires_at > time() - HOUR_IN_SECONDS
+				|| ! is_object( $wpdb )
+				|| empty( $wpdb->options )
+				|| ! method_exists( $wpdb, 'prepare' )
+				|| ! method_exists( $wpdb, 'query' )
+			) {
+				return true;
+			}
+
+			// Atomically claim only a failed retry row: an active owner's numeric
+			// value never matches. Moving off ':failed' keeps other contenders
+			// from claiming and revoking the same user a second time.
+			$claim_value = time() . ':enforcing';
+			$claimed     = $wpdb->query(
+				$wpdb->prepare(
+					"UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s AND option_value LIKE %s",
+					$claim_value,
+					self::REFRESH_LOCK_PREFIX . $user_id,
+					'%:failed'
+				)
+			);
+			if ( 1 !== $claimed ) {
+				return true;
+			}
+
+			// Reload metadata after claiming: a concurrent refresh may have
+			// extended the token. enforce_session_limit() re-checks expiry and
+			// returns non-WP_Error when fresh, in which case release our claim.
+			wp_cache_delete( $user_id, 'user_meta' );
+			$enforced = $this->enforce_session_limit( $user_id, true );
+			if ( ! is_wp_error( $enforced ) ) {
+				$this->release_refresh_lock( $user_id, $claim_value );
+			}
+			return $enforced;
+		}
+
+		wp_cache_delete( $user_id, 'user_meta' );
+		if ( $automatic && ! $this->still_needs_refresh( $user_id ) ) {
+			$this->release_refresh_lock( $user_id, $acquired_at );
+			return true;
 		}
 
 		$result = $this->refresh_locked( $user_id );
 		if ( is_wp_error( $result ) ) {
-			// Keep the lock to throttle retries against a struggling IdP.
-			return $this->enforce_session_limit( $user_id, $result );
+			// Take an exclusive non-':failed' state while handling the outcome so
+			// contenders cannot concurrently enforce overdue revocation. Only
+			// publish the ':failed' retry cooldown if grace still applies. A stale
+			// owner (0 rows) must neither touch a replacement nor revoke sessions.
+			$enforcing_value = (string) $acquired_at . ':enforcing';
+			$marked          = $wpdb->query(
+				$wpdb->prepare(
+					"UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s AND option_value = %s",
+					$enforcing_value,
+					self::REFRESH_LOCK_PREFIX . $user_id,
+					(string) $acquired_at
+				)
+			);
+			if ( 1 !== $marked ) {
+				return $result;
+			}
+
+			$enforced = $this->enforce_session_limit( $user_id, $result );
+			if ( is_wp_error( $enforced ) && 'oidc_sessions_revoked' !== $enforced->get_error_code() ) {
+				$wpdb->query(
+					$wpdb->prepare(
+						"UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s AND option_value = %s",
+						(string) $acquired_at . ':failed',
+						self::REFRESH_LOCK_PREFIX . $user_id,
+						$enforcing_value
+					)
+				);
+			}
+			return $enforced;
 		}
 
 		$this->release_refresh_lock( $user_id, $acquired_at );
@@ -275,7 +372,7 @@ class OIDC_Token_Refresh {
 	 * @return true|WP_Error Original result unless all sessions were revoked.
 	 */
 	private function enforce_session_limit( int $user_id, bool|WP_Error $result ): bool|WP_Error {
-		if ( ! is_wp_error( $result ) || 'invalid_grant' !== $result->get_error_code() ) {
+		if ( ! is_wp_error( $result ) || ! in_array( $result->get_error_code(), array( 'invalid_grant', 'oidc_rotation_required' ), true ) ) {
 			$expires_at = $this->token_manager->get_expiration_time( $user_id );
 			// Without a known expiry we cannot establish a bounded grace period.
 			if ( null !== $expires_at && $expires_at > time() - HOUR_IN_SECONDS ) {
@@ -285,6 +382,7 @@ class OIDC_Token_Refresh {
 
 		// Tokens are shared. End every session before removing the credentials
 		// that cause subsequent requests to check the user's access.
+		do_action( 'secure_oidc_before_session_revocation', $user_id );
 		WP_Session_Tokens::get_instance( $user_id )->destroy_all();
 		$this->token_manager->clear_tokens( $user_id );
 
@@ -378,7 +476,7 @@ class OIDC_Token_Refresh {
 		if ( 0 === $claimed ) {
 			$claimed = $wpdb->query(
 				$wpdb->prepare(
-					"UPDATE {$wpdb->options} SET option_value = %d WHERE option_name = %s AND CAST(option_value AS UNSIGNED) <= %d",
+					"UPDATE {$wpdb->options} SET option_value = %d WHERE option_name = %s AND CAST(SUBSTRING_INDEX(option_value, ':', 1) AS UNSIGNED) <= %d",
 					$now,
 					$key,
 					$now - self::REFRESH_LOCK_TTL
@@ -396,10 +494,10 @@ class OIDC_Token_Refresh {
 	/**
 	 * Release only this request's claim, not a later owner's replacement.
 	 *
-	 * @param int $user_id     The WordPress user ID.
-	 * @param int $acquired_at Acquisition timestamp.
+	 * @param int        $user_id     The WordPress user ID.
+	 * @param int|string $acquired_at Claim value (timestamp or timestamped enforcement claim).
 	 */
-	private function release_refresh_lock( int $user_id, int $acquired_at ): void {
+	private function release_refresh_lock( int $user_id, int|string $acquired_at ): void {
 		global $wpdb;
 		$wpdb->query(
 			$wpdb->prepare(
@@ -413,15 +511,16 @@ class OIDC_Token_Refresh {
 	/**
 	 * Remove abandoned locks even for users who never return.
 	 *
-	 * @param bool $force Bypass sampling for deterministic tests.
+	 * @param bool          $force   Bypass sampling for deterministic tests.
+	 * @param callable|null $sampler Optional random integer callable ( min, max ); defaults to random_int().
 	 */
-	private function maybe_sweep_expired_locks( bool $force = false ): void {
+	private function maybe_sweep_expired_locks( bool $force = false, ?callable $sampler = null ): void {
 		global $wpdb;
 		if ( ! is_object( $wpdb ) || empty( $wpdb->options ) || ! method_exists( $wpdb, 'query' ) || ! method_exists( $wpdb, 'prepare' ) || ! method_exists( $wpdb, 'esc_like' ) ) {
 			return;
 		}
 		try {
-			if ( ! $force && 1 !== random_int( 1, 100 ) ) {
+			if ( ! $force && 1 !== ( $sampler ?? 'random_int' )( 1, 100 ) ) {
 				return;
 			}
 		} catch ( \Throwable $e ) {
@@ -430,7 +529,7 @@ class OIDC_Token_Refresh {
 
 		$wpdb->query(
 			$wpdb->prepare(
-				"DELETE FROM {$wpdb->options} WHERE option_name LIKE %s AND CAST(option_value AS UNSIGNED) <= %d LIMIT 100",
+				"DELETE FROM {$wpdb->options} WHERE option_name LIKE %s AND CAST(SUBSTRING_INDEX(option_value, ':', 1) AS UNSIGNED) <= %d LIMIT 100",
 				$wpdb->esc_like( self::REFRESH_LOCK_PREFIX ) . '%',
 				time() - self::REFRESH_LOCK_TTL
 			)

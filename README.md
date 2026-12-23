@@ -159,6 +159,7 @@ WordPress sessions for one account share the tokens from its latest OIDC sign-in
 With **Enable Auto Token Refresh** turned on:
 
 - If the IdP rejects a refresh with `invalid_grant`, the plugin clears the tokens and ends **all WordPress sessions for that account**, including password logins. Revoking the latest IdP session can therefore sign the user out everywhere, even when the refresh runs in the background.
+- If **Enforce Token Rotation** is enabled and a refresh response omits a new refresh token or returns the unchanged one, the plugin treats this policy failure like `invalid_grant` rather than an outage: it immediately clears the tokens and ends **all WordPress sessions for that account**, even when the refresh runs in the background at shutdown. There is no one-hour retry grace period.
 - During a temporary outage (such as a timeout or HTTP 503), the plugin keeps sessions and tokens for retries for up to **one hour after the access token expires**. If refresh still fails after that deadline, the user is signed out across sessions.
 
 ### Back-Channel Logout

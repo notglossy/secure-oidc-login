@@ -31,6 +31,9 @@ class OIDCSessionLogoutTest extends OIDCTestCase
     private OIDC_Token_Manager $manager;
     private OIDC_Client&Mockery\MockInterface $client;
     private array $meta = [];
+    private array $actionListeners = [];
+    private int $revocationListenerAdds = 0;
+    private int $revocationCallbackRuns = 0;
     private array $environment = [];
     private mixed $previousDatabase;
 
@@ -50,6 +53,7 @@ class OIDCSessionLogoutTest extends OIDCTestCase
         Functions\when('is_user_logged_in')->justReturn(true);
         Functions\when('get_current_user_id')->justReturn(42);
         Functions\when('wp_salt')->justReturn('test-salt-value-for-unit-testing');
+        Functions\when('wp_cache_delete')->justReturn(true);
         Functions\when('get_user_meta')->alias(fn($id, $key) => $this->meta[$id][$key] ?? '');
         Functions\when('update_user_meta')->alias(function ($id, $key, $value) {
             $this->meta[$id][$key] = $value;
@@ -183,5 +187,161 @@ class OIDCSessionLogoutTest extends OIDCTestCase
         $this->expectException(RuntimeException::class);
         $this->expectExceptionMessage('Login redirect intercepted');
         $this->plugin->maybe_refresh_tokens();
+    }
+
+    public function testImmediateInvalidGrantSloRedirectsViaLogoutHandlerWithPreservedHint(): void
+    {
+        $this->stubActionBus();
+        add_action('wp_logout', [$this->plugin, 'handle_logout'], 10, 1);
+        WP_Session_Tokens::$sessions[42] = [['expiration' => time() + 3600], ['expiration' => time() + 7200]];
+        Functions\when('get_option')->justReturn([
+            'enable_auto_token_refresh' => true,
+            'enable_single_logout' => true,
+            'end_session_endpoint' => 'https://idp.example.com/logout',
+            'client_id' => 'test-client',
+        ]);
+        Functions\when('home_url')->justReturn('https://site.example.com/');
+
+        $this->client->shouldReceive('refresh_token')->once()->andReturn(new WP_Error('invalid_grant', 'Revoked'));
+        $loggedOut = false;
+        Functions\when('wp_logout')->alias(function () use (&$loggedOut) {
+            $this->assertSame([], WP_Session_Tokens::get_instance(42)->get_all());
+            $this->assertSame([], $this->meta[42]);
+            $loggedOut = true;
+            // WordPress fires wp_logout, dispatching to the registered handler.
+            do_action('wp_logout', 42);
+        });
+        Functions\expect('wp_safe_redirect')->never();
+        $redirect = new RuntimeException('IdP logout redirect intercepted');
+        $capturedUrl = null;
+        Functions\when('wp_redirect')->alias(function ($url) use ($redirect, &$capturedUrl) {
+            $capturedUrl = $url;
+            throw $redirect;
+        });
+
+        try {
+            $this->plugin->maybe_refresh_tokens();
+            $this->fail('Expected IdP logout redirect');
+        } catch (RuntimeException $exception) {
+            $this->assertSame($redirect, $exception);
+        }
+
+        $this->assertTrue($loggedOut);
+        $this->assertSame(1, $this->revocationListenerAdds);
+        $this->assertSame(1, $this->revocationCallbackRuns);
+        $this->assertSame([], $this->actionListeners['secure_oidc_before_session_revocation']);
+        $this->assertIsString($capturedUrl);
+        $this->assertStringStartsWith('https://idp.example.com/logout?', $capturedUrl);
+        parse_str(parse_url($capturedUrl, PHP_URL_QUERY), $params);
+        $this->assertSame($this->getSampleTokenResponse()['id_token'], $params['id_token_hint']);
+        $this->assertSame('https://site.example.com/', $params['post_logout_redirect_uri']);
+        $this->assertSame('test-client', $params['client_id']);
+        $this->assertSame([], $this->meta[42]);
+        $this->assertSame([], WP_Session_Tokens::get_instance(42)->get_all());
+        $this->assertSame([42], WP_Session_Tokens::$destroyed_user_ids);
+    }
+
+    public function testImmediateInvalidGrantWithSloDisabledClearsThroughLogoutHandlerAndRedirectsToLogin(): void
+    {
+        $this->stubActionBus();
+        add_action('wp_logout', [$this->plugin, 'handle_logout'], 10, 1);
+        WP_Session_Tokens::$sessions[42] = [['expiration' => time() + 3600]];
+        Functions\when('get_option')->justReturn([
+            'enable_auto_token_refresh' => true,
+            'enable_single_logout' => false,
+            'end_session_endpoint' => 'https://idp.example.com/logout',
+        ]);
+
+        $this->client->shouldReceive('refresh_token')->once()->andReturn(new WP_Error('invalid_grant', 'Revoked'));
+        $loggedOut = false;
+        Functions\when('wp_logout')->alias(function () use (&$loggedOut) {
+            $loggedOut = true;
+            do_action('wp_logout', 42);
+        });
+        Functions\expect('wp_redirect')->never();
+        Functions\when('wp_login_url')->justReturn('https://site.example.com/wp-login.php');
+        $redirect = new RuntimeException('Login redirect intercepted');
+        Functions\when('wp_safe_redirect')->alias(function ($url) use (&$loggedOut, $redirect) {
+            $this->assertTrue($loggedOut);
+            $this->assertSame('https://site.example.com/wp-login.php', $url);
+            throw $redirect;
+        });
+
+        try {
+            $this->plugin->maybe_refresh_tokens();
+            $this->fail('Expected login redirect');
+        } catch (RuntimeException $exception) {
+            $this->assertSame($redirect, $exception);
+        }
+
+        $this->assertTrue($loggedOut);
+        $this->assertSame(0, $this->revocationListenerAdds);
+        $this->assertSame(0, $this->revocationCallbackRuns);
+        $this->assertSame([], $this->actionListeners['secure_oidc_before_session_revocation'] ?? []);
+        $this->assertSame([], $this->meta[42]);
+        $this->assertSame([], WP_Session_Tokens::get_instance(42)->get_all());
+        $this->assertSame([42], WP_Session_Tokens::$destroyed_user_ids);
+    }
+
+    public function testShutdownInvalidGrantWithSloClearsTokensWithoutLogoutOrRedirect(): void
+    {
+        $this->stubActionBus();
+        $this->assertTrue($this->manager->store_tokens(42, ['expires_in' => 120] + $this->getSampleTokenResponse()));
+        WP_Session_Tokens::$sessions[42] = [['expiration' => time() + 3600]];
+        Functions\when('get_option')->justReturn([
+            'enable_auto_token_refresh' => true,
+            'enable_single_logout' => true,
+            'end_session_endpoint' => 'https://idp.example.com/logout',
+        ]);
+
+        $this->client->shouldReceive('refresh_token')->once()->andReturn(new WP_Error('invalid_grant', 'Revoked'));
+        Functions\expect('wp_logout')->never();
+        Functions\expect('wp_redirect')->never();
+        Functions\expect('wp_safe_redirect')->never();
+
+        // Synchronous phase defers refresh and removes the SLO listener at once.
+        $this->plugin->maybe_refresh_tokens();
+        $this->assertSame(1, $this->revocationListenerAdds);
+        $this->assertSame([], $this->actionListeners['secure_oidc_before_session_revocation']);
+        $this->assertNotEmpty($this->meta[42]);
+
+        // Run the real shutdown callback registered by schedule_deferred_refresh().
+        do_action('shutdown');
+
+        $this->assertSame(0, $this->revocationCallbackRuns);
+        $this->assertSame([], $this->meta[42]);
+        $this->assertSame([], WP_Session_Tokens::get_instance(42)->get_all());
+        $this->assertSame([42], WP_Session_Tokens::$destroyed_user_ids);
+    }
+
+    private function stubActionBus(): void
+    {
+        Functions\when('add_action')->alias(function ($hook, $callback, $priority = 10, $accepted = 1) {
+            $this->actionListeners[$hook][] = ['callback' => $callback, 'accepted' => $accepted];
+            if ('secure_oidc_before_session_revocation' === $hook) {
+                ++$this->revocationListenerAdds;
+            }
+            return true;
+        });
+        Functions\when('remove_action')->alias(function ($hook, $callback) {
+            foreach ($this->actionListeners[$hook] ?? [] as $index => $listener) {
+                if ($listener['callback'] === $callback) {
+                    unset($this->actionListeners[$hook][$index]);
+                }
+            }
+            $this->actionListeners[$hook] = array_values($this->actionListeners[$hook] ?? []);
+            return true;
+        });
+        Functions\when('do_action')->alias(function ($hook, ...$args) {
+            foreach ($this->actionListeners[$hook] ?? [] as $listener) {
+                if ('secure_oidc_before_session_revocation' === $hook) {
+                    // Must fire before sessions and stored tokens are wiped.
+                    $this->assertNotEmpty(WP_Session_Tokens::get_instance($args[0])->get_all());
+                    $this->assertNotEmpty($this->meta[$args[0]]);
+                    ++$this->revocationCallbackRuns;
+                }
+                ($listener['callback'])(...array_slice($args, 0, $listener['accepted']));
+            }
+        });
     }
 }

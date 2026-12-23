@@ -192,6 +192,13 @@ class Secure_OIDC_Login {
 	/** @var OIDC_Token_Refresh Handles automatic token refresh */
 	private $token_refresh;
 
+	/**
+	 * Request-local, user-bound ID tokens preserved for single logout on revocation.
+	 *
+	 * @var array<int, string>
+	 */
+	private array $revocation_id_tokens = array();
+
 	/** @var OIDC_Native_Login_Guard Decides which password logins may proceed */
 	private $native_login_guard;
 
@@ -1047,14 +1054,22 @@ class Secure_OIDC_Login {
 		// Get settings with environment variable support
 		$end_session_endpoint = self::get_setting( 'end_session_endpoint', $options );
 
+		// Consume any handoff from session revocation so it cannot be reused.
+		$handoff_id_token = $this->revocation_id_tokens[ $user_id ] ?? '';
+		unset( $this->revocation_id_tokens[ $user_id ] );
+
 		// Get ID token before clearing (needed for single logout)
 		$id_token = '';
 		if ( ! empty( $end_session_endpoint ) && self::get_bool_setting( 'enable_single_logout', $options ) ) {
-			$maybe_id_token = $this->token_manager->get_id_token( $user_id );
-			if ( ! is_wp_error( $maybe_id_token ) ) {
-				$id_token = $maybe_id_token;
+			if ( '' !== $handoff_id_token ) {
+				$id_token = $handoff_id_token;
 			} else {
-				OIDC_Token_Crypto::log_error( 'ID token retrieval failed during logout: ' . $maybe_id_token->get_error_message() );
+				$maybe_id_token = $this->token_manager->get_id_token( $user_id );
+				if ( ! is_wp_error( $maybe_id_token ) ) {
+					$id_token = $maybe_id_token;
+				} else {
+					OIDC_Token_Crypto::log_error( 'ID token retrieval failed during logout: ' . $maybe_id_token->get_error_message() );
+				}
 			}
 		}
 
@@ -1109,7 +1124,32 @@ class Secure_OIDC_Login {
 		}
 
 		$user_id = get_current_user_id();
-		$result  = $this->token_refresh->maybe_refresh_async( $user_id );
+
+		// Capture an id_token_hint only across a synchronous revocation with SLO
+		// configured. The listener is removed before wp_logout() and never runs
+		// during shutdown refreshes or when SLO is disabled.
+		$slo_listener = null;
+		if ( ! empty( self::get_setting( 'end_session_endpoint', $options ) )
+			&& self::get_bool_setting( 'enable_single_logout', $options ) ) {
+			$slo_listener = function ( int $hook_user_id ) use ( $user_id ): void {
+				if ( $hook_user_id !== $user_id ) {
+					return;
+				}
+				$id_token = $this->token_manager->get_id_token( $hook_user_id );
+				if ( ! is_wp_error( $id_token ) && '' !== $id_token ) {
+					$this->revocation_id_tokens[ $hook_user_id ] = $id_token;
+				}
+			};
+			add_action( 'secure_oidc_before_session_revocation', $slo_listener, 10, 1 );
+		}
+
+		try {
+			$result = $this->token_refresh->maybe_refresh_async( $user_id );
+		} finally {
+			if ( null !== $slo_listener ) {
+				remove_action( 'secure_oidc_before_session_revocation', $slo_listener, 10 );
+			}
+		}
 
 		// Refresh already destroyed the server-side sessions. Clear this browser's cookie too.
 		if ( is_wp_error( $result ) && 'oidc_sessions_revoked' === $result->get_error_code() ) {
