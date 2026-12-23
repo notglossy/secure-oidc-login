@@ -207,6 +207,13 @@ class OIDC_User_Index {
 	public static function link_subject( int $user_id, string $subject, string $issuer ): int|bool {
 		$previous = get_user_meta( $user_id, self::LEGACY_SUBJECT_META_KEY, true );
 
+		// SECURITY: The issuer is written first. An issuer without a subject is
+		// ignored, but a subject without an issuer would match any issuer.
+		if ( false === update_user_meta( $user_id, self::ISSUER_META_KEY, $issuer )
+			&& get_user_meta( $user_id, self::ISSUER_META_KEY, true ) !== $issuer ) {
+			return false;
+		}
+
 		$result = update_user_meta( $user_id, self::LEGACY_SUBJECT_META_KEY, $subject );
 
 		if ( false === $result ) {
@@ -218,11 +225,6 @@ class OIDC_User_Index {
 			}
 
 			$result = true;
-		}
-
-		if ( false === update_user_meta( $user_id, self::ISSUER_META_KEY, $issuer )
-			&& get_user_meta( $user_id, self::ISSUER_META_KEY, true ) !== $issuer ) {
-			return false;
 		}
 
 		// Relinked to a different subject: drop the old index row so the

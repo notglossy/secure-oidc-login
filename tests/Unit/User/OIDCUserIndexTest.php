@@ -224,7 +224,9 @@ class OIDCUserIndexTest extends OIDCTestCase
     }
 
     /**
-     * Test link_subject writes the legacy row and the indexed row.
+     * Test link_subject writes the issuer, the legacy row and the indexed row.
+     *
+     * The issuer must come first: a subject without one matches any issuer.
      */
     public function testLinkSubjectWritesLegacyAndIndexedRows(): void
     {
@@ -241,8 +243,8 @@ class OIDCUserIndexTest extends OIDCTestCase
         $this->assertTrue($result);
         $this->assertSame(
             [
-                [42, 'oidc_subject', 'user-123-abc'],
                 [42, 'oidc_issuer', self::ISSUER],
+                [42, 'oidc_subject', 'user-123-abc'],
                 [42, OIDC_User_Index::subject_index_key('user-123-abc'), '1'],
             ],
             $updated
@@ -301,7 +303,7 @@ class OIDCUserIndexTest extends OIDCTestCase
 
         $this->assertTrue($result);
         $this->assertSame(
-            ['oidc_subject', 'oidc_issuer', OIDC_User_Index::subject_index_key('user-123-abc')],
+            ['oidc_issuer', 'oidc_subject', OIDC_User_Index::subject_index_key('user-123-abc')],
             $updated,
             'The indexed row must still be asserted on an idempotent re-link'
         );
@@ -314,13 +316,13 @@ class OIDCUserIndexTest extends OIDCTestCase
      */
     public function testLinkSubjectReturnsFalseWhenLegacyWriteFails(): void
     {
-        $update_calls = 0;
+        $updated = [];
         $deleted = false;
 
         Functions\when('get_user_meta')->justReturn('old-subject');
-        Functions\when('update_user_meta')->alias(function () use (&$update_calls) {
-            $update_calls++;
-            return false;
+        Functions\when('update_user_meta')->alias(function ($user_id, $key) use (&$updated) {
+            $updated[] = $key;
+            return 'oidc_issuer' === $key;
         });
         Functions\when('delete_user_meta')->alias(function () use (&$deleted) {
             $deleted = true;
@@ -330,7 +332,7 @@ class OIDCUserIndexTest extends OIDCTestCase
         $result = OIDC_User_Index::link_subject(42, 'new-subject', self::ISSUER);
 
         $this->assertFalse($result);
-        $this->assertSame(1, $update_calls, 'The index row must not be written when the legacy write fails');
+        $this->assertSame(['oidc_issuer', 'oidc_subject'], $updated, 'The index row must not be written when the legacy write fails');
         $this->assertFalse($deleted);
     }
 
