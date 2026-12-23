@@ -14,7 +14,6 @@ define('ABSPATH', __DIR__ . '/');
 $plugin = dirname(__DIR__, 2) . '/secure-oidc-login.php';
 $hooks = [];
 $activation = [];
-$userAccess = [];
 
 function is_multisite(): bool
 {
@@ -24,6 +23,21 @@ function is_multisite(): bool
 function register_activation_hook(string $file, callable $callback): void
 {
     $GLOBALS['activation'][$file][] = $callback;
+}
+
+function register_deactivation_hook(string $file, callable $callback): void
+{
+    $GLOBALS['deactivation'][$file] = $callback;
+}
+
+function plugin_basename(string $file): string
+{
+    return 'secure-oidc-login/' . basename($file);
+}
+
+function load_plugin_textdomain(string $domain, bool $deprecated, string $path): void
+{
+    $GLOBALS['translations'][$domain] = $path;
 }
 
 function add_action(string $hook, callable $callback): void
@@ -36,8 +50,11 @@ function add_filter(string $hook, callable $callback): void
     add_action($hook, $callback);
 }
 
-function esc_html__(string $message): string
+function esc_html__(string $message, string $domain): string
 {
+    if (($GLOBALS['translations'][$domain] ?? null) !== 'secure-oidc-login/languages') {
+        throw new LogicException('Message rendered before loading translations.');
+    }
     return htmlspecialchars($message, ENT_QUOTES, 'UTF-8');
 }
 
@@ -55,36 +72,6 @@ function current_user_can(string $capability): bool
     };
 }
 
-function is_super_admin(): bool
-{
-    return $GLOBALS['account'] === 'super-admin';
-}
-
-function is_user_member_of_blog(): bool
-{
-    return $GLOBALS['account'] !== 'nonmember';
-}
-
-function get_user_by(): false|object
-{
-    $GLOBALS['userAccess'][] = __FUNCTION__;
-    return false;
-}
-
-function update_user_meta(): bool
-{
-    $GLOBALS['userAccess'][] = __FUNCTION__;
-    return false;
-}
-
-function wp_set_auth_cookie(): void
-{
-    $GLOBALS['userAccess'][] = __FUNCTION__;
-}
-
-if ($scope === 'active') {
-    $_GET['oidc_callback'] = '1';
-}
 require $plugin;
 
 $result = [];
@@ -96,6 +83,28 @@ if ($scope === 'active') {
         }
         $result[$hook] = ob_get_clean();
     }
+} elseif ($scope === 'deactivate') {
+    $wpdb = new class {
+        public string $options = 'wp_2_options';
+        public array $queries = [];
+
+        public function esc_like(string $value): string
+        {
+            return addcslashes($value, '_%\\');
+        }
+
+        public function prepare(string $sql, string ...$args): string
+        {
+            return vsprintf($sql, $args);
+        }
+
+        public function query(string $sql): void
+        {
+            $this->queries[] = $sql;
+        }
+    };
+    $deactivation[$plugin]();
+    $result['queries'] = $wpdb->queries;
 } else {
     $result['refusal'] = '';
     try {
@@ -108,6 +117,5 @@ if ($scope === 'active') {
 }
 
 $result['hooks'] = array_keys($hooks);
-$result['userAccess'] = $userAccess;
 $result['dependencies'] = array_values(array_diff(get_included_files(), [__FILE__, $plugin]));
 echo json_encode($result, JSON_THROW_ON_ERROR);

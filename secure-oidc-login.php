@@ -23,10 +23,32 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
+/** Load translations when the plugin initializes or displays a Multisite message. */
+function secure_oidc_login_load_textdomain(): void {
+	load_plugin_textdomain( 'secure-oidc-login', false, dirname( plugin_basename( __FILE__ ) ) . '/languages' );
+}
+
+// Cleanup must also work when the plugin runtime is disabled.
+register_deactivation_hook(
+	__FILE__,
+	static function () {
+		global $wpdb;
+		$wpdb->query(
+			$wpdb->prepare(
+				"DELETE FROM {$wpdb->options} WHERE option_name LIKE %s OR option_name LIKE %s OR option_name LIKE %s",
+				$wpdb->esc_like( '_transient_oidc_' ) . '%',
+				$wpdb->esc_like( '_transient_timeout_oidc_' ) . '%',
+				$wpdb->esc_like( 'oidc_refresh_lock_' ) . '%'
+			)
+		);
+	}
+);
+
 if ( is_multisite() ) {
 	register_activation_hook(
 		__FILE__,
 		static function () {
+			secure_oidc_login_load_textdomain();
 			wp_die( esc_html__( 'Secure OIDC Login supports only single-site WordPress installations and cannot be activated on Multisite.', 'secure-oidc-login' ) );
 		}
 	);
@@ -36,6 +58,7 @@ if ( is_multisite() ) {
 			return;
 		}
 
+		secure_oidc_login_load_textdomain();
 		echo '<div class="notice notice-error"><p>';
 		echo esc_html__( 'Secure OIDC Login supports only single-site WordPress installations and is not running on Multisite. Deactivate it on the Plugins screen or ask your network administrator to deactivate it.', 'secure-oidc-login' );
 		echo '</p></div>';
@@ -214,7 +237,6 @@ class Secure_OIDC_Login {
 		add_filter( 'login_errors', array( $this, 'display_login_errors' ) );
 
 		register_activation_hook( __FILE__, array( $this, 'activate' ) );
-		register_deactivation_hook( __FILE__, array( $this, 'deactivate' ) );
 	}
 
 	/**
@@ -223,7 +245,7 @@ class Secure_OIDC_Login {
 	 * Loads translations and handles OIDC callback/login requests.
 	 */
 	public function init(): void {
-		load_plugin_textdomain( 'secure-oidc-login', false, dirname( plugin_basename( __FILE__ ) ) . '/languages' );
+		secure_oidc_login_load_textdomain();
 
 		// Handle OIDC callback from identity provider
 		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Routing flag only; the callback is authenticated by the state param + HttpOnly cookie binding, not a WP nonce.
@@ -1312,21 +1334,6 @@ class Secure_OIDC_Login {
 		if ( ! get_option( 'secure_oidc_login_settings' ) ) {
 			add_option( 'secure_oidc_login_settings', $default_options );
 		}
-	}
-
-	/**
-	 * Plugin deactivation hook. Cleans up OIDC-related transients and refresh locks.
-	 */
-	public function deactivate(): void {
-		global $wpdb;
-		$wpdb->query(
-			$wpdb->prepare(
-				"DELETE FROM {$wpdb->options} WHERE option_name LIKE %s OR option_name LIKE %s OR option_name LIKE %s",
-				$wpdb->esc_like( '_transient_oidc_' ) . '%',
-				$wpdb->esc_like( '_transient_timeout_oidc_' ) . '%',
-				$wpdb->esc_like( OIDC_Token_Refresh::REFRESH_LOCK_PREFIX ) . '%'
-			)
-		);
 	}
 }
 

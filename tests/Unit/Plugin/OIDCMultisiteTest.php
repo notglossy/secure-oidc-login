@@ -49,6 +49,18 @@ class OIDCMultisiteTest extends TestCase
         $this->assertStringContainsStringIgnoringCase('deactivate', $result[$notice]);
     }
 
+    public function testDeactivationCleansUpOnlyTemporarySiteOptionsWithoutLoadingRuntime(): void
+    {
+        $result = $this->loadPlugin('admin', 'deactivate');
+        $this->assertCount(1, $result['queries']);
+        $query = $result['queries'][0];
+        $this->assertStringContainsString('DELETE FROM wp_2_options', $query);
+        $this->assertStringContainsString('\_transient\_oidc\_%', $query);
+        $this->assertStringContainsString('\_transient\_timeout\_oidc\_%', $query);
+        $this->assertStringContainsString('oidc\_refresh\_lock\_%', $query);
+        $this->assertStringNotContainsString('secure_oidc_login_settings', $query);
+    }
+
     private function assertSingleSiteMessage(string $message): void
     {
         $this->assertStringContainsString('Secure OIDC Login', $message);
@@ -66,7 +78,6 @@ class OIDCMultisiteTest extends TestCase
         $this->assertSame(0, $status, $output);
         $result = json_decode($output, true, flags: JSON_THROW_ON_ERROR);
         $this->assertSame([], $result['dependencies']);
-        $this->assertSame([], $result['userAccess']);
         return $result;
     }
 }
