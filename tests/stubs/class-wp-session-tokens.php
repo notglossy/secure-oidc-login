@@ -23,6 +23,9 @@ if (!class_exists('WP_Session_Tokens')) {
          */
         public static array $destroyed_user_ids = [];
 
+        /** @var array<int, array<array-key, array<string, mixed>>> Live sessions by user ID. */
+        public static array $sessions = [];
+
         /**
          * The user this instance manages sessions for.
          *
@@ -50,11 +53,22 @@ if (!class_exists('WP_Session_Tokens')) {
         }
 
         /**
+         * Return all live sessions for this user.
+         *
+         * @return list<array<string, mixed>>
+         */
+        public function get_all(): array
+        {
+            return array_values(self::$sessions[$this->user_id] ?? []);
+        }
+
+        /**
          * Record that all sessions for this user were destroyed.
          */
         public function destroy_all(): void
         {
             self::$destroyed_user_ids[] = $this->user_id;
+            unset(self::$sessions[$this->user_id]);
         }
 
         /**
@@ -63,6 +77,7 @@ if (!class_exists('WP_Session_Tokens')) {
         public static function reset(): void
         {
             self::$destroyed_user_ids = [];
+            self::$sessions = [];
         }
     }
 }

@@ -152,6 +152,18 @@ If a provider URL or client credential fails validation when you save, the setti
 | Enable Back-Channel Logout | End WordPress sessions when the IdP reports a logout (OIDC Back-Channel Logout 1.0). Register `<site>/?rest_route=/secure-oidc-login/v1/backchannel-logout` (shown on the settings page) as the back-channel logout URI at your IdP. |
 | Remember Users | Keep users logged in with WordPress's persistent 14-day cookie (default). Disable to use a session cookie that expires when the browser closes, aligning the WordPress session more closely with the IdP session. Also filterable via `secure_oidc_login_remember_user`. |
 
+### Automatic Token Refresh and Logout
+
+WordPress sessions for one account share the tokens from its latest OIDC sign-in. Signing out in one browser keeps those tokens while another WordPress session remains, so refresh checks can continue. With **Single Logout** enabled, the plugin still sends the available ID token as `id_token_hint` to the IdP.
+
+If you sign in again while a refresh is in progress, the plugin ignores the old refresh response. A rejection of the previous token cannot sign you out of the new session.
+
+With **Enable Auto Token Refresh** turned on:
+
+- If the IdP rejects a refresh with `invalid_grant`, the plugin clears the tokens and ends **all WordPress sessions for that account**, including password logins. Revoking the latest IdP session can therefore sign the user out everywhere, even when the refresh runs in the background.
+- If **Enforce Token Rotation** is enabled and a refresh response omits a new refresh token or returns the unchanged one, the plugin treats this policy failure like `invalid_grant` rather than an outage: it immediately clears the tokens and ends **all WordPress sessions for that account**, even when the refresh runs in the background at shutdown. There is no one-hour retry grace period.
+- During a temporary outage (such as a timeout or HTTP 503), the plugin keeps sessions and tokens for retries for up to **one hour after the access token expires**. If refresh still fails after that deadline, the user is signed out across sessions.
+
 ### Back-Channel Logout
 
 When enabled, the IdP can terminate WordPress sessions directly (server-to-server) when the user's IdP session ends, without waiting for a token refresh or cookie expiry. Invalid requests from the same IP do not block a valid logout.
