@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-23
+
+Security release with four fixes for login matching, native login blocking and token storage, plus a button for resetting identity links. Read the upgrade notes below before updating.
+
 ### Added
 - "Reset Identity Links" button on the settings page, for linking accounts again after changing identity provider. It signs out every linked user except the administrator who runs it. On multisite it is limited to network administrators (#104)
 
@@ -24,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Tokens stored by earlier versions can no longer be read. With automatic token refresh enabled, users sign in again once their current access token expires.
 - With Single Logout enabled, users who were already signed in before the upgrade are signed out of WordPress only, not of the identity provider, the first time they log out. This stops once they have signed in again. On shared computers, have users sign out before you upgrade.
 - Old tokens stay in the database until each user's next login. To remove them now, delete the `wp_usermeta` rows whose `meta_value` starts with `enc:v2:`.
+- If your identity provider has a UserInfo endpoint, its response must include `sub`, or sign-ins are refused. Check this before you update.
 - If you change identity provider, or your provider changes its issuer URL or issues new `sub` values, existing links must be reset with the new "Reset Identity Links" button. See "Changing Identity Provider" in the README.
 
 ## [1.4.0] - 2026-10-10
@@ -252,7 +257,8 @@ First stable release. Comprehensive security audit completed with no critical or
 - Flexible email verification
 - PHPStan level 6 compliance
 
-[Unreleased]: https://github.com/notglossy/secure-oidc-login/compare/v1.4.0...HEAD
+[Unreleased]: https://github.com/notglossy/secure-oidc-login/compare/v1.5.0...HEAD
+[1.5.0]: https://github.com/notglossy/secure-oidc-login/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/notglossy/secure-oidc-login/compare/v1.4.0-beta...v1.4.0
 [1.4.0-beta]: https://github.com/notglossy/secure-oidc-login/compare/v1.3.1...v1.4.0-beta
 [1.3.1]: https://github.com/notglossy/secure-oidc-login/compare/v1.3.0...v1.3.1
