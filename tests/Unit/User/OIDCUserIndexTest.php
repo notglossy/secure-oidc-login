@@ -102,7 +102,7 @@ class OIDCUserIndexTest extends OIDCTestCase
         });
         // The stale user was relinked to a different subject at some point.
         Functions\when('get_user_meta')->alias(function ($user_id, $key, $single = false) {
-            return 'oidc_subject' === $key ? 'someone-else' : [];
+            return 42 === $user_id ? 'user-123-abc' : 'someone-else';
         });
         Functions\when('delete_user_meta')->alias(function ($user_id, $key) use (&$deleted) {
             $deleted[] = [$user_id, $key];
@@ -135,6 +135,7 @@ class OIDCUserIndexTest extends OIDCTestCase
             }
             return [];
         });
+        Functions\when('get_user_meta')->justReturn('user-123-abc');
         Functions\when('update_user_meta')->alias(function ($user_id, $key, $value) use (&$indexed) {
             $indexed[] = [$user_id, $key, $value];
             return true;
@@ -158,6 +159,61 @@ class OIDCUserIndexTest extends OIDCTestCase
         Functions\when('get_users')->justReturn([]);
 
         $this->assertNull(OIDC_User_Index::find_user_by_subject('unknown-subject'));
+    }
+
+    /**
+     * Test subjects the database considers equal do not resolve to a user.
+     *
+     * Regression test for #103: WordPress collations ignore case, accents and
+     * trailing spaces, so the query can return a user with a similar subject.
+     *
+     * @dataProvider similarSubjectProvider
+     */
+    public function testFindUserBySubjectRejectsSimilarSubject(string $subject): void
+    {
+        $user = $this->makeUser(42);
+
+        Functions\when('get_users')->alias(
+            fn($args) => 'oidc_subject' === $args['meta_key'] ? [$user] : []
+        );
+        Functions\when('get_user_meta')->justReturn('alice');
+        Functions\expect('update_user_meta')->never();
+
+        $this->assertNull(OIDC_User_Index::find_user_by_subject($subject));
+    }
+
+    /**
+     * Subjects MySQL treats as equal to "alice".
+     *
+     * @return array<string, array{string}>
+     */
+    public static function similarSubjectProvider(): array
+    {
+        return [
+            'case' => ['ALICE'],
+            'accent' => ["alic\u{e9}"],
+            'trailing spaces' => ['alice   '],
+        ];
+    }
+
+    /**
+     * Test a similar subject returned first does not hide the exact match.
+     */
+    public function testFindUserBySubjectLooksPastSimilarSubject(): void
+    {
+        $similar = $this->makeUser(7);
+        $exact = $this->makeUser(42);
+
+        Functions\when('get_users')->alias(function ($args) use ($similar, $exact) {
+            if ('oidc_subject' !== $args['meta_key']) {
+                return [];
+            }
+            return array_slice([$similar, $exact], 0, $args['number'] ?? null);
+        });
+        Functions\when('get_user_meta')->alias(fn($user_id) => 42 === $user_id ? 'alice' : 'ALICE');
+        Functions\when('update_user_meta')->justReturn(true);
+
+        $this->assertSame($exact, OIDC_User_Index::find_user_by_subject('alice'));
     }
 
     /**

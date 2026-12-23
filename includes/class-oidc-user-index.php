@@ -116,18 +116,23 @@ class OIDC_User_Index {
 			array(
 				'meta_key'   => self::LEGACY_SUBJECT_META_KEY,
 				'meta_value' => $subject,
-				'number'     => 1,
 			)
 		);
 
-		if ( empty( $users ) ) {
-			return null;
+		// SECURITY: The database compares meta_value with the column collation,
+		// which ignores case, accents and trailing spaces, while sub is
+		// case-sensitive (OIDC Core §2). Only an exact match may resolve. The
+		// query is not limited to one row, so a near-match cannot hide it.
+		foreach ( $users as $user ) {
+			if ( get_user_meta( $user->ID, self::LEGACY_SUBJECT_META_KEY, true ) === $subject ) {
+				// Lazy migration: index this user so the next lookup skips the scan.
+				update_user_meta( $user->ID, self::subject_index_key( $subject ), '1' );
+
+				return $user;
+			}
 		}
 
-		// Lazy migration: index this user so the next lookup skips the scan.
-		update_user_meta( $users[0]->ID, self::subject_index_key( $subject ), '1' );
-
-		return $users[0];
+		return null;
 	}
 
 	/**

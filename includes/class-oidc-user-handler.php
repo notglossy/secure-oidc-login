@@ -55,14 +55,15 @@ class OIDC_User_Handler {
 		// SECURITY: Validate sub claim consistency per OIDC Core spec §5.3.4.
 		// The ID token's sub was cryptographically verified via JWT signature, but the
 		// UserInfo response is only authenticated by the bearer access token. If the
-		// UserInfo endpoint returns a different sub, reject authentication to prevent
-		// identity spoofing or account takeover.
-		if ( isset( $userinfo['sub'] ) && isset( $id_token_claims['sub'] )
-			&& $userinfo['sub'] !== $id_token_claims['sub'] ) {
+		// UserInfo endpoint returns a different sub, or omits it (§5.3.2 makes it
+		// REQUIRED), reject authentication to prevent identity spoofing or account
+		// takeover. $userinfo is empty when no UserInfo endpoint is configured.
+		if ( ! empty( $userinfo ) && isset( $id_token_claims['sub'] )
+			&& ( $userinfo['sub'] ?? null ) !== $id_token_claims['sub'] ) {
 			$log_msg = sprintf(
 				'Sub claim mismatch between ID token and UserInfo (id_token sub: %s, userinfo sub: %s)',
 				$id_token_claims['sub'],
-				$userinfo['sub']
+				is_scalar( $userinfo['sub'] ?? null ) ? $userinfo['sub'] : '(missing or invalid)'
 			);
 			error_log( '[Secure OIDC Login] ' . $log_msg );
 
@@ -74,7 +75,7 @@ class OIDC_User_Handler {
 
 		// Combine claims from both sources (userinfo takes precedence for overlapping keys)
 		// This allows userinfo endpoint to provide more detailed/updated information
-		$claims = array_merge( $id_token_claims, $userinfo );
+		$claims = $this->merge_claims( $id_token_claims, $userinfo );
 
 		// The 'sub' (subject) claim is the unique, persistent identifier from the IdP
 		// It never changes for a user, even if they change email/username at the IdP
@@ -152,7 +153,33 @@ class OIDC_User_Handler {
 
 			$user = get_user_by( 'email', $email );
 
+			// SECURITY: The database matches emails with a collation that also ignores
+			// accents, so a lookalike address can return someone else's account.
+			if ( $user && 0 !== strcasecmp( $user->user_email, $email ) ) {
+				error_log( sprintf( '[Secure OIDC Login] Refused to link by email: address is only similar to the one on the account (user_id: %d)', $user->ID ) );
+
+				return new WP_Error(
+					'oidc_email_mismatch',
+					__( 'Cannot link account: the email address does not exactly match an existing account.', 'secure-oidc-login' )
+				);
+			}
+
 			if ( $user ) {
+				// SECURITY: Email addresses get reassigned, subjects do not. Never move an
+				// account that already belongs to one identity to another because the
+				// email matches. An administrator can allow it by deleting the user's
+				// oidc_subject meta (see README).
+				$linked_subject = get_user_meta( $user->ID, OIDC_User_Index::LEGACY_SUBJECT_META_KEY, true );
+
+				if ( ! empty( $linked_subject ) && $linked_subject !== $subject ) {
+					error_log( sprintf( '[Secure OIDC Login] Refused to link by email: account is already linked to another OIDC identity (user_id: %d)', $user->ID ) );
+
+					return new WP_Error(
+						'oidc_account_already_linked',
+						__( 'Cannot link account: it is already linked to a different identity.', 'secure-oidc-login' )
+					);
+				}
+
 				// Link this WordPress account to the OIDC identity
 				// CRITICAL: If metadata storage fails, authentication should fail
 				// Without the oidc_subject link, future logins will fail or create duplicate accounts
@@ -184,6 +211,40 @@ class OIDC_User_Handler {
 		}
 
 		return $this->create_user( $subject, $claims );
+	}
+
+	/**
+	 * Merge ID token and UserInfo claims, with UserInfo taking precedence.
+	 *
+	 * SECURITY: email_verified only says something about the email address it was
+	 * issued with. A plain merge could combine the flag from one source with the
+	 * address from the other, so it is taken from the source that supplied the
+	 * email. The ID token's flag is also accepted when UserInfo repeats the same
+	 * address without a flag of its own.
+	 *
+	 * @param array<string, mixed> $id_token_claims Claims from the ID token.
+	 * @param array<string, mixed> $userinfo        Claims from the userinfo endpoint.
+	 * @return array<string, mixed> The merged claims.
+	 */
+	private function merge_claims( array $id_token_claims, array $userinfo ): array {
+		$claims         = array_merge( $id_token_claims, $userinfo );
+		$id_token_email = $this->get_claim_value( $id_token_claims, 'email_claim', 'email' );
+		$userinfo_email = $this->get_claim_value( $userinfo, 'email_claim', 'email' );
+
+		if ( '' === $userinfo_email ) {
+			$email_verified = $id_token_claims['email_verified'] ?? null;
+		} elseif ( isset( $userinfo['email_verified'] ) || 0 !== strcasecmp( $id_token_email, $userinfo_email ) ) {
+			$email_verified = $userinfo['email_verified'] ?? null;
+		} else {
+			$email_verified = $id_token_claims['email_verified'] ?? null;
+		}
+
+		unset( $claims['email_verified'] );
+		if ( null !== $email_verified ) {
+			$claims['email_verified'] = $email_verified;
+		}
+
+		return $claims;
 	}
 
 	/**

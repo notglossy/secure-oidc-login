@@ -313,7 +313,9 @@ class OIDCBackchannelLogoutTest extends OIDCTestCase
             }
             return [];
         });
-        Functions\when('get_user_meta')->justReturn([]);
+        Functions\when('get_user_meta')->alias(
+            fn($user_id, $key, $single = false) => 'oidc_subject' === $key ? 'user-123-abc' : []
+        );
         Functions\when('delete_user_meta')->justReturn(true);
 
         $indexed = [];

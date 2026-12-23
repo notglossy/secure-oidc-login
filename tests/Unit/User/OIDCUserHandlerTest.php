@@ -556,7 +556,9 @@ class OIDCUserHandlerTest extends OIDCTestCase
         ];
 
         $userinfo = [
+            'sub' => 'user123',
             'email' => 'new@example.com',
+            'email_verified' => true,
             'name' => 'Updated Name',
         ];
 
@@ -573,7 +575,7 @@ class OIDCUserHandlerTest extends OIDCTestCase
         // Userinfo email should take precedence
         $result = $this->handler->get_or_create_user($idTokenClaims, $userinfo);
 
-        $this->assertIsObject($result);
+        $this->assertInstanceOf(WP_User::class, $result);
     }
 
     /**
@@ -615,6 +617,7 @@ class OIDCUserHandlerTest extends OIDCTestCase
         $userinfo = [
             'sub' => 'user-123-abc',
             'email' => 'new@example.com',
+            'email_verified' => true,
             'name' => 'Updated Name',
         ];
 
@@ -635,9 +638,11 @@ class OIDCUserHandlerTest extends OIDCTestCase
     }
 
     /**
-     * Test get_or_create_user succeeds when UserInfo does not contain a sub claim.
+     * Test get_or_create_user rejects a UserInfo response without a sub claim.
+     *
+     * Per OIDC Core spec §5.3.2, sub is REQUIRED in the UserInfo response.
      */
-    public function testGetOrCreateUserAllowsUserinfoWithoutSub(): void
+    public function testGetOrCreateUserRejectsUserinfoWithoutSub(): void
     {
         $idTokenClaims = [
             'sub' => 'user-123-abc',
@@ -645,25 +650,102 @@ class OIDCUserHandlerTest extends OIDCTestCase
             'email_verified' => true,
         ];
 
-        $userinfo = [
-            'email' => 'updated@example.com',
-            'name' => 'John Doe',
+        $result = $this->handler->get_or_create_user($idTokenClaims, ['email' => 'user@example.com']);
+
+        $this->assertInstanceOf(WP_Error::class, $result);
+        $this->assertSame('oidc_sub_mismatch', $result->get_error_code());
+    }
+
+    /**
+     * Test email_verified only applies to the address it was issued with (#104).
+     *
+     * @dataProvider emailVerifiedSourceProvider
+     *
+     * @param array<string, mixed> $idToken  Email claims in the ID token.
+     * @param array<string, mixed> $userinfo Email claims in the UserInfo response.
+     * @param bool                 $accepted Whether the login should succeed.
+     */
+    public function testEmailVerifiedIsTakenFromTheSourceOfTheEmail(array $idToken, array $userinfo, bool $accepted): void
+    {
+        $sub = ['sub' => 'user-123-abc'];
+        Functions\when('get_user_by')->alias(
+            fn($field, $value) => $field === 'ID' ? new WP_User(1, 'newuser') : false
+        );
+
+        $result = $this->handler->get_or_create_user($sub + $idToken, $sub + $userinfo);
+
+        if ($accepted) {
+            $this->assertInstanceOf(WP_User::class, $result);
+        } else {
+            $this->assertInstanceOf(WP_Error::class, $result);
+            $this->assertStringContainsString('not verified', $result->get_error_message());
+        }
+    }
+
+    /**
+     * Combinations of email and email_verified across the two sources.
+     *
+     * @return array<string, array{array<string, mixed>, array<string, mixed>, bool}>
+     */
+    public static function emailVerifiedSourceProvider(): array
+    {
+        $verified = ['email' => 'me@example.com', 'email_verified' => true];
+
+        return [
+            'different userinfo email, no flag' => [$verified, ['email' => 'admin@example.com'], false],
+            'different userinfo email, own flag' => [$verified, ['email' => 'new@example.com', 'email_verified' => true], true],
+            'same userinfo email, no flag' => [$verified, ['email' => 'Me@example.com'], true],
+            'same userinfo email, flagged false' => [$verified, ['email' => 'me@example.com', 'email_verified' => false], false],
+            'userinfo without email' => [$verified, ['name' => 'Me'], true],
+            'userinfo flag without email' => [['email' => 'me@example.com'], ['email_verified' => true], false],
         ];
+    }
 
-        Functions\when('get_users')->justReturn([]);
-        Functions\when('get_user_by')->alias(function($field, $value) {
-            if ($field === 'ID' && $value === 1) {
-                return new WP_User(1, 'nosubuser', 'updated@example.com');
-            }
-            return false;
-        });
+    /**
+     * Test an account linked to one subject is not relinked to another (#104).
+     */
+    public function testGetOrCreateUserRefusesToRelinkLinkedAccount(): void
+    {
+        $claims = $this->getSampleClaims();
+        Functions\when('get_user_by')->justReturn(new WP_User(99, 'testuser', $claims['email']));
+        Functions\when('get_user_meta')->alias(
+            fn($user_id, $key, $single = false) => $key === 'oidc_subject' ? 'previous-owner' : ''
+        );
+        Functions\expect('update_user_meta')->never();
+
+        $result = $this->handler->get_or_create_user($claims);
+
+        $this->assertInstanceOf(WP_Error::class, $result);
+        $this->assertSame('oidc_account_already_linked', $result->get_error_code());
+    }
+
+    /**
+     * Test a lookalike email returned by the database is not linked (#103).
+     */
+    public function testGetOrCreateUserRefusesSimilarEmail(): void
+    {
+        $claims = $this->getSampleClaims();
+        $claims['email'] = "\u{e4}dmin@example.com";
         Functions\when('is_email')->justReturn(true);
-        Functions\when('sanitize_user')->alias(fn($username) => $username);
+        Functions\when('get_user_by')->justReturn(new WP_User(1, 'admin', 'admin@example.com'));
+        Functions\expect('update_user_meta')->never();
 
-        $result = $this->handler->get_or_create_user($idTokenClaims, $userinfo);
+        $result = $this->handler->get_or_create_user($claims);
 
-        $this->assertIsObject($result);
-        $this->assertNotInstanceOf(WP_Error::class, $result);
+        $this->assertInstanceOf(WP_Error::class, $result);
+        $this->assertSame('oidc_email_mismatch', $result->get_error_code());
+    }
+
+    /**
+     * Test an email differing only in ASCII case still links.
+     */
+    public function testGetOrCreateUserLinksEmailRegardlessOfCase(): void
+    {
+        $claims = $this->getSampleClaims();
+        $user = new WP_User(99, 'testuser', strtoupper($claims['email']));
+        Functions\when('get_user_by')->justReturn($user);
+
+        $this->assertSame($user, $this->handler->get_or_create_user($claims));
     }
 
     /**

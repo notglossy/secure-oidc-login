@@ -445,6 +445,22 @@ add_action('secure_oidc_login_user_created', function($user_id, $claims) {
 }, 10, 2);
 ```
 
+## Changing Identity Provider
+
+Each WordPress account is linked to one identity, using the `sub` claim from your identity provider. A sign-in with the same email but a different `sub` is refused, because email addresses can be reassigned to someone else.
+
+If you move to a new provider, or yours starts issuing new `sub` values, reset the links so users can be linked again by verified email. For one user:
+
+```bash
+wp user meta delete <user> oidc_subject
+```
+
+For all users:
+
+```bash
+wp user list --field=ID | xargs -I{} wp user meta delete {} oidc_subject
+```
+
 ## Security Considerations
 
 - **Always use HTTPS** in production
