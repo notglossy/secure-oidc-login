@@ -73,9 +73,9 @@ class OIDCTokenManagerTest extends OIDCTestCase
         $this->assertArrayHasKey('oidc_refresh_token_hash', $stored_meta);
 
         // Verify tokens are encrypted (prefixed)
-        $this->assertStringStartsWith('enc:v2:', $stored_meta['oidc_access_token']);
-        $this->assertStringStartsWith('enc:v2:', $stored_meta['oidc_id_token']);
-        $this->assertStringStartsWith('enc:v2:', $stored_meta['oidc_refresh_token']);
+        $this->assertStringStartsWith('enc:v3:', $stored_meta['oidc_access_token']);
+        $this->assertStringStartsWith('enc:v3:', $stored_meta['oidc_id_token']);
+        $this->assertStringStartsWith('enc:v3:', $stored_meta['oidc_refresh_token']);
     }
 
     /**
@@ -329,7 +329,7 @@ class OIDCTokenManagerTest extends OIDCTestCase
      */
     public function testHasRefreshTokenReturnsTrue(): void
     {
-        Functions\when('get_user_meta')->justReturn('enc:v2:encrypted-data');
+        Functions\when('get_user_meta')->justReturn('enc:v3:encrypted-data');
 
         $result = $this->manager->has_refresh_token(123);
 
@@ -454,7 +454,7 @@ class OIDCTokenManagerTest extends OIDCTestCase
     {
         $user_id = 123;
         // Malformed encrypted token that will fail decryption
-        $malformed = 'enc:v2:' . base64_encode('short');
+        $malformed = 'enc:v3:' . base64_encode('short');
 
         Functions\when('get_user_meta')->alias(function ($uid, $key, $single) use ($user_id, $malformed) {
             if ($uid === $user_id && $key === 'oidc_access_token' && $single) {
@@ -476,7 +476,7 @@ class OIDCTokenManagerTest extends OIDCTestCase
     {
         $user_id = 123;
         // Malformed encrypted token that will fail decryption
-        $malformed = 'enc:v2:' . base64_encode('short');
+        $malformed = 'enc:v3:' . base64_encode('short');
 
         Functions\when('get_user_meta')->alias(function ($uid, $key, $single) use ($user_id, $malformed) {
             if ($uid === $user_id && $key === 'oidc_refresh_token' && $single) {
@@ -498,7 +498,7 @@ class OIDCTokenManagerTest extends OIDCTestCase
     {
         $user_id = 123;
         // Malformed encrypted token that will fail decryption
-        $malformed = 'enc:v2:' . base64_encode('short');
+        $malformed = 'enc:v3:' . base64_encode('short');
 
         Functions\when('get_user_meta')->alias(function ($uid, $key, $single) use ($user_id, $malformed) {
             if ($uid === $user_id && $key === 'oidc_id_token' && $single) {
@@ -694,7 +694,7 @@ class OIDCTokenManagerTest extends OIDCTestCase
         $user_id = 123;
 
         // Test with completely invalid encrypted data
-        $invalid_data = 'enc:v2:' . base64_encode('x'); // Too short to be valid
+        $invalid_data = 'enc:v3:' . base64_encode('x'); // Too short to be valid
 
         Functions\when('get_user_meta')->alias(function ($uid, $key, $single) use ($user_id, $invalid_data) {
             if ($uid === $user_id && $single) {
