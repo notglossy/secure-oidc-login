@@ -497,8 +497,9 @@ class OIDCUserIndexTest extends OIDCTestCase
         unset($GLOBALS['wpdb']);
 
         $this->assertSame($expected, $result);
-        // The issuer goes last: a subject without an issuer would match any issuer.
-        $this->assertSame($linked > 0 ? ($deleted ? ['oidc_subject', 'oidc_issuer'] : ['oidc_subject']) : [], $keys);
+        // Issuer rows must stay: deleting them could strip the issuer from a link
+        // made during the reset, and that link would then match any issuer.
+        $this->assertSame($linked > 0 ? ['oidc_subject'] : [], $keys);
     }
 
     /**

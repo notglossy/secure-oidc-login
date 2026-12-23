@@ -373,6 +373,29 @@ class OIDCTokenManagerTest extends OIDCTestCase
     }
 
     /**
+     * Test clear_all_tokens removes the same meta as clear_tokens, for every user.
+     */
+    public function testClearAllTokensRemovesAllMetaForEveryUser(): void
+    {
+        $per_user = [];
+        $for_all = [];
+        Functions\when('delete_user_meta')->alias(function ($uid, $key) use (&$per_user) {
+            $per_user[] = $key;
+            return true;
+        });
+        Functions\when('delete_metadata')->alias(function ($type, $id, $key, $value, $all) use (&$for_all) {
+            $this->assertSame(['user', 0, true], [$type, $id, $all]);
+            $for_all[] = $key;
+            return true;
+        });
+
+        $this->manager->clear_tokens(123);
+        $this->manager->clear_all_tokens();
+
+        $this->assertSame($per_user, $for_all);
+    }
+
+    /**
      * Test default expires_in is used when not provided.
      */
     public function testDefaultExpiresInUsed(): void

@@ -293,15 +293,11 @@ class OIDC_User_Index {
 		}
 
 		// delete_metadata() with $delete_all also clears the affected user meta caches.
-		if ( ! delete_metadata( 'user', 0, self::LEGACY_SUBJECT_META_KEY, '', true ) ) {
-			return false;
-		}
-
-		// Last, and unchecked: an issuer without a subject is ignored and is
-		// overwritten by the next link. The reverse would match any issuer.
-		delete_metadata( 'user', 0, self::ISSUER_META_KEY, '', true );
-
-		return $count;
+		// SECURITY: Issuer rows are left in place. Without a subject they are ignored,
+		// and the next link overwrites them. Deleting them here could strip the
+		// issuer from a link made while this runs, and that link would then match
+		// any issuer.
+		return delete_metadata( 'user', 0, self::LEGACY_SUBJECT_META_KEY, '', true ) ? $count : false;
 	}
 
 	/**
