@@ -23,6 +23,81 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
+/** Load translations when the plugin initializes or displays a Multisite message. */
+function secure_oidc_login_load_textdomain(): void {
+	load_plugin_textdomain( 'secure-oidc-login', false, dirname( plugin_basename( __FILE__ ) ) . '/languages' );
+}
+
+// Shared with token refresh, including when the runtime is disabled.
+const SECURE_OIDC_REFRESH_LOCK_PREFIX = 'oidc_refresh_lock_';
+
+/** Remove temporary OIDC options for the current site. */
+function secure_oidc_login_cleanup_site(): void {
+	global $wpdb;
+	$wpdb->query(
+		$wpdb->prepare(
+			"DELETE FROM {$wpdb->options} WHERE option_name LIKE %s OR option_name LIKE %s OR option_name LIKE %s",
+			$wpdb->esc_like( '_transient_oidc_' ) . '%',
+			$wpdb->esc_like( '_transient_timeout_oidc_' ) . '%',
+			$wpdb->esc_like( SECURE_OIDC_REFRESH_LOCK_PREFIX ) . '%'
+		)
+	);
+}
+
+register_deactivation_hook(
+	__FILE__,
+	static function ( bool $network_wide ) {
+		if ( ! $network_wide || ! is_multisite() ) {
+			secure_oidc_login_cleanup_site();
+			return;
+		}
+
+		// WordPress fires the network deactivation hook once, not once per site.
+		$args = array(
+			'network_id' => get_current_network_id(),
+			'fields'     => 'ids',
+			'number'     => 100,
+			'offset'     => 0,
+		);
+		do {
+			$site_ids = get_sites( $args );
+			foreach ( $site_ids as $site_id ) {
+				switch_to_blog( (int) $site_id );
+				try {
+					secure_oidc_login_cleanup_site();
+				} finally {
+					restore_current_blog();
+				}
+			}
+			$args['offset'] += $args['number'];
+		} while ( count( $site_ids ) === $args['number'] );
+	}
+);
+
+if ( is_multisite() ) {
+	register_activation_hook(
+		__FILE__,
+		static function () {
+			secure_oidc_login_load_textdomain();
+			wp_die( esc_html__( 'Secure OIDC Login supports only single-site WordPress installations and cannot be activated on Multisite.', 'secure-oidc-login' ) );
+		}
+	);
+
+	$secure_oidc_multisite_notice = static function () {
+		if ( ! current_user_can( 'manage_options' ) && ! current_user_can( 'manage_network_plugins' ) ) {
+			return;
+		}
+
+		secure_oidc_login_load_textdomain();
+		echo '<div class="notice notice-error"><p>';
+		echo esc_html__( 'Secure OIDC Login supports only single-site WordPress installations and is not running on Multisite. Deactivate it on the Plugins screen or ask your network administrator to deactivate it.', 'secure-oidc-login' );
+		echo '</p></div>';
+	};
+	add_action( 'admin_notices', $secure_oidc_multisite_notice );
+	add_action( 'network_admin_notices', $secure_oidc_multisite_notice );
+	return;
+}
+
 // Plugin version constant - used for cache busting and compatibility checks
 define( 'SECURE_OIDC_LOGIN_VERSION', '1.5.0' );
 // Plugin directory path constant - used for including files (has trailing slash)
@@ -192,7 +267,6 @@ class Secure_OIDC_Login {
 		add_filter( 'login_errors', array( $this, 'display_login_errors' ) );
 
 		register_activation_hook( __FILE__, array( $this, 'activate' ) );
-		register_deactivation_hook( __FILE__, array( $this, 'deactivate' ) );
 	}
 
 	/**
@@ -201,7 +275,7 @@ class Secure_OIDC_Login {
 	 * Loads translations and handles OIDC callback/login requests.
 	 */
 	public function init(): void {
-		load_plugin_textdomain( 'secure-oidc-login', false, dirname( plugin_basename( __FILE__ ) ) . '/languages' );
+		secure_oidc_login_load_textdomain();
 
 		// Handle OIDC callback from identity provider
 		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Routing flag only; the callback is authenticated by the state param + HttpOnly cookie binding, not a WP nonce.
@@ -1290,21 +1364,6 @@ class Secure_OIDC_Login {
 		if ( ! get_option( 'secure_oidc_login_settings' ) ) {
 			add_option( 'secure_oidc_login_settings', $default_options );
 		}
-	}
-
-	/**
-	 * Plugin deactivation hook. Cleans up OIDC-related transients and refresh locks.
-	 */
-	public function deactivate(): void {
-		global $wpdb;
-		$wpdb->query(
-			$wpdb->prepare(
-				"DELETE FROM {$wpdb->options} WHERE option_name LIKE %s OR option_name LIKE %s OR option_name LIKE %s",
-				$wpdb->esc_like( '_transient_oidc_' ) . '%',
-				$wpdb->esc_like( '_transient_timeout_oidc_' ) . '%',
-				$wpdb->esc_like( OIDC_Token_Refresh::REFRESH_LOCK_PREFIX ) . '%'
-			)
-		);
 	}
 }
 

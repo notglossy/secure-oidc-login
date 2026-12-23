@@ -71,7 +71,7 @@ class OIDC_Token_Refresh {
 	 *
 	 * @var string
 	 */
-	const REFRESH_LOCK_PREFIX = 'oidc_refresh_lock_';
+	const REFRESH_LOCK_PREFIX = SECURE_OIDC_REFRESH_LOCK_PREFIX;
 
 	/**
 	 * OIDC Client instance for token operations.

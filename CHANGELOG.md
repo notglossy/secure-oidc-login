@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Secure OIDC Login now runs only on single-site WordPress. Multisite activation is refused and existing Multisite installations stop handling sign-ins. Confirm another way to sign in before upgrading, then deactivate the plugin on the network or individual sites where it was enabled.
+
 ## [1.5.0] - 2026-12-23
 
 Security release with four fixes for login matching, native login blocking and token storage, plus a button for resetting identity links. Read the upgrade notes below before updating.

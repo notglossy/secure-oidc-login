@@ -35,6 +35,9 @@ if (!defined('SECURE_OIDC_LOGIN_PLUGIN_URL')) {
     define('SECURE_OIDC_LOGIN_PLUGIN_URL', 'https://example.com/wp-content/plugins/secure-oidc-login/');
 }
 
+// The isolated suite loads the refresh class without the plugin entry point.
+define('SECURE_OIDC_REFRESH_LOCK_PREFIX', 'oidc_refresh_lock_');
+
 // Define WordPress authentication constants for crypto tests
 if (!defined('SECURE_AUTH_KEY')) {
     define('SECURE_AUTH_KEY', 'test-secure-auth-key-for-unit-tests-only');
