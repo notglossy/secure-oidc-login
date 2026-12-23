@@ -696,6 +696,7 @@ class OIDC_Admin {
 			'oidc_user_section',
 			array(
 				'field'       => 'require_verified_email',
+				'default'     => true,
 				'description' => __( 'Require the identity provider to verify email addresses. Disable only for trusted IdPs.', 'secure-oidc-login' ),
 			)
 		);

@@ -208,6 +208,16 @@ class Secure_OIDC_Login {
 	}
 
 	/**
+	 * Load stored settings, allowing environment-only installs without an option.
+	 *
+	 * @return array<string, mixed> Stored settings before environment overrides.
+	 */
+	private static function load_settings(): array {
+		$options = get_option( 'secure_oidc_login_settings', array() );
+		return is_array( $options ) ? $options : array();
+	}
+
+	/**
 	 * Get a plugin setting value, checking environment variables first.
 	 *
 	 * Environment variables take precedence over database settings for sensitive values.
@@ -362,7 +372,7 @@ class Secure_OIDC_Login {
 	 * Only displays if OIDC is properly configured.
 	 */
 	public function add_login_button(): void {
-		$options = get_option( 'secure_oidc_login_settings' );
+		$options = self::load_settings();
 
 		// Check for required settings, including environment variables
 		$client_id              = self::get_setting( 'client_id', $options );
@@ -454,7 +464,7 @@ class Secure_OIDC_Login {
 	 * Injects CSS to hide username/password fields unless emergency bypass is active.
 	 */
 	public function hide_native_login_form(): void {
-		$options = get_option( 'secure_oidc_login_settings' );
+		$options = self::load_settings();
 
 		if ( ! self::get_bool_setting( 'disable_native_login', $options ) ) {
 			return;
@@ -527,7 +537,7 @@ class Secure_OIDC_Login {
 			return $user;
 		}
 
-		$options = get_option( 'secure_oidc_login_settings' );
+		$options = self::load_settings();
 
 		if ( ! self::get_bool_setting( 'disable_native_login', $options ) ) {
 			return $user;
@@ -623,7 +633,7 @@ class Secure_OIDC_Login {
 		// Record this login attempt
 		$this->rate_limiter->record_attempt( 'login' );
 
-		$options = get_option( 'secure_oidc_login_settings' );
+		$options = self::load_settings();
 
 		// Get settings with environment variable support
 		$client_id              = self::get_setting( 'client_id', $options );
@@ -812,10 +822,7 @@ class Secure_OIDC_Login {
 		delete_transient( 'oidc_state_' . $state );
 		$this->clear_state_cookie();
 
-		$options = get_option( 'secure_oidc_login_settings' );
-		if ( ! is_array( $options ) ) {
-			$options = array();
-		}
+		$options = self::load_settings();
 
 		// SECURITY: Validate the RFC 9207 `iss` authorization response parameter before
 		// processing the response. This defends against IdP mix-up attacks: a response
@@ -1030,7 +1037,7 @@ class Secure_OIDC_Login {
 			return;
 		}
 
-		$options = get_option( 'secure_oidc_login_settings' );
+		$options = self::load_settings();
 
 		// Get settings with environment variable support
 		$end_session_endpoint = self::get_setting( 'end_session_endpoint', $options );
@@ -1088,7 +1095,7 @@ class Secure_OIDC_Login {
 			return;
 		}
 
-		$options = get_option( 'secure_oidc_login_settings' );
+		$options = self::load_settings();
 
 		// Check if auto-refresh is enabled
 		if ( ! self::get_bool_setting( 'enable_auto_token_refresh', $options ) ) {

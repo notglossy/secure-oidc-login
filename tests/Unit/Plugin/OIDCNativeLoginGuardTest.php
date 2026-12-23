@@ -27,6 +27,8 @@ class OIDCNativeLoginGuardTest extends OIDCTestCase
     protected function setUp(): void
     {
         parent::setUp();
+        putenv('SECURE_OIDC_CLIENT_ID');
+        putenv('SECURE_OIDC_AUTHORIZATION_ENDPOINT');
         putenv('SECURE_OIDC_DISABLE_NATIVE_LOGIN');
         putenv('SECURE_OIDC_ENABLE_EMERGENCY_BYPASS');
         unset($_GET['native'], $_POST['native']);
@@ -34,6 +36,9 @@ class OIDCNativeLoginGuardTest extends OIDCTestCase
 
     protected function tearDown(): void
     {
+        putenv('SECURE_OIDC_CLIENT_ID');
+        putenv('SECURE_OIDC_AUTHORIZATION_ENDPOINT');
+        putenv('SECURE_OIDC_LOGIN_BUTTON_TEXT');
         putenv('SECURE_OIDC_DISABLE_NATIVE_LOGIN');
         putenv('SECURE_OIDC_ENABLE_EMERGENCY_BYPASS');
         unset($_GET['native'], $_POST['native']);
@@ -120,6 +125,62 @@ class OIDCNativeLoginGuardTest extends OIDCTestCase
         $user = new WP_User(7, 'admin');
 
         $this->assertBlocked($plugin->block_native_authentication($user, 'admin', 'password'));
+    }
+
+    public function testEnvironmentOnlyProviderBlocksPasswordAuthentication(): void
+    {
+        $this->configureEnvironmentOnlyProvider();
+        $plugin = $this->createPlugin();
+        $user = new WP_User(7, 'admin');
+
+        $this->assertBlocked($plugin->block_native_authentication($user, 'admin', 'password'));
+    }
+
+    public function testEnvironmentOnlyProviderReplacesNativeLoginWithSSO(): void
+    {
+        $this->configureEnvironmentOnlyProvider();
+        putenv('SECURE_OIDC_LOGIN_BUTTON_TEXT=Company sign-in');
+        Functions\when('wp_login_url')->justReturn('https://example.com/wp-login.php');
+        Functions\when('add_query_arg')->justReturn('https://example.com/wp-login.php?oidc_login=1');
+        $plugin = $this->createPlugin();
+
+        $this->expectOutputRegex('/#loginform input.*display:\s*none.*<a href="[^"]+oidc_login=1"[^>]*>\s*Company sign-in/s');
+        $plugin->hide_native_login_form();
+        $plugin->add_login_button();
+    }
+
+    public function testEnvironmentOnlyProviderHonorsEmergencyBypass(): void
+    {
+        $this->configureEnvironmentOnlyProvider();
+        putenv('SECURE_OIDC_ENABLE_EMERGENCY_BYPASS=true');
+        $_GET['native'] = '1';
+        $plugin = $this->createPlugin();
+        $user = new WP_User(7, 'admin');
+
+        $this->expectOutputString('');
+        $plugin->hide_native_login_form();
+        $this->assertSame($user, $plugin->block_native_authentication($user, 'admin', 'password'));
+    }
+
+    public function testMissingOptionWithoutProviderKeepsNativeLoginAvailable(): void
+    {
+        Functions\when('get_option')->justReturn(false);
+        putenv('SECURE_OIDC_DISABLE_NATIVE_LOGIN=true');
+        $plugin = $this->createPlugin();
+        $user = new WP_User(7, 'admin');
+
+        $this->expectOutputString('');
+        $plugin->hide_native_login_form();
+        $plugin->add_login_button();
+        $this->assertSame($user, $plugin->block_native_authentication($user, 'admin', 'password'));
+    }
+
+    private function configureEnvironmentOnlyProvider(): void
+    {
+        Functions\when('get_option')->justReturn(false);
+        putenv('SECURE_OIDC_DISABLE_NATIVE_LOGIN=true');
+        putenv('SECURE_OIDC_CLIENT_ID=client-id');
+        putenv('SECURE_OIDC_AUTHORIZATION_ENDPOINT=https://idp.example.com/authorize');
     }
 
     /**

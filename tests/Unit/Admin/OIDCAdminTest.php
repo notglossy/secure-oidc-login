@@ -1017,6 +1017,44 @@ class OIDCAdminTest extends OIDCTestCase
         $this->assertStringNotContainsString('checked', $output);
     }
 
+    public function testVerifiedEmailStaysEnabledOnUnrelatedSaveAfterOverrideRemoval(): void
+    {
+        $_POST['_wpnonce'] = 'valid-nonce';
+        putenv('SECURE_OIDC_REQUIRE_VERIFIED_EMAIL=false');
+
+        try {
+            $settings = $this->admin->sanitize_settings([]);
+            $this->assertArrayNotHasKey('require_verified_email', $settings);
+            putenv('SECURE_OIDC_REQUIRE_VERIFIED_EMAIL');
+
+            Functions\when('get_option')->justReturn($settings);
+            Functions\when('esc_attr')->alias(fn($v) => $v);
+            Functions\when('esc_html')->alias(fn($v) => $v);
+            $field = $this->registeredSettingsFields()['require_verified_email'];
+            ob_start();
+            $field['callback']($field['args']);
+            $output = ob_get_clean();
+
+            $this->assertStringNotContainsString('Security Warning:', $output);
+            $this->assertStringNotContainsString(' disabled', $output);
+            $this->assertSame(1, preg_match(
+                '/<input type="checkbox" name="secure_oidc_login_settings\[require_verified_email\]" value="([^"]+)" checked\b/',
+                $output,
+                $matches
+            ));
+
+            $saved = $this->admin->sanitize_settings([
+                'login_button_text' => 'Sign in',
+                'require_verified_email' => $matches[1],
+            ]);
+            $this->assertSame('Sign in', $saved['login_button_text']);
+            $this->assertTrue($saved['require_verified_email']);
+        } finally {
+            putenv('SECURE_OIDC_REQUIRE_VERIFIED_EMAIL');
+            unset($_POST['_wpnonce']);
+        }
+    }
+
     /**
      * Test render_checkbox_field shows security warning when require_verified_email is disabled.
      */
@@ -1027,10 +1065,13 @@ class OIDCAdminTest extends OIDCTestCase
         Functions\when('esc_html')->alias(fn($v) => $v);
         Functions\when('esc_html__')->alias(fn($v, $d) => $v);
 
+        $field = $this->registeredSettingsFields()['require_verified_email'];
         ob_start();
-        $this->admin->render_checkbox_field(['field' => 'require_verified_email']);
+        $field['callback']($field['args']);
         $output = ob_get_clean();
 
+        $this->assertStringContainsString('type="checkbox"', $output);
+        $this->assertStringNotContainsString('checked', $output);
         $this->assertStringContainsString('Security Warning:', $output);
         $this->assertStringContainsString('account takeover', $output);
     }
@@ -2143,10 +2184,7 @@ class OIDCAdminTest extends OIDCTestCase
         $this->assertStringContainsString('value=""', $output);
     }
 
-    /**
-     * Test register_settings registers the signing algorithm hidden field.
-     */
-    public function testRegisterSettingsRegistersSigningAlgField(): void
+    private function registeredSettingsFields(): array
     {
         $registered_fields = [];
 
@@ -2158,11 +2196,21 @@ class OIDCAdminTest extends OIDCTestCase
             $registered_fields[$id] = [
                 'title' => $title,
                 'callback' => $callback,
+                'args' => $args,
                 'section' => $section,
             ];
         });
 
         $this->admin->register_settings();
+        return $registered_fields;
+    }
+
+    /**
+     * Test register_settings registers the signing algorithm hidden field.
+     */
+    public function testRegisterSettingsRegistersSigningAlgField(): void
+    {
+        $registered_fields = $this->registeredSettingsFields();
 
         $this->assertArrayHasKey('id_token_signing_alg_values_supported', $registered_fields);
         $this->assertSame('', $registered_fields['id_token_signing_alg_values_supported']['title']);
