@@ -82,20 +82,34 @@ class OIDCTokenRefreshTest extends OIDCTestCase
             {
                 $this->queries[] = $sql;
                 if (str_starts_with($sql, 'INSERT IGNORE INTO site_options')) {
-                    [$key, $now] = $this->args;
+                    [$key, $value] = $this->args;
                     if (isset($this->locks[$key])) {
                         return 0;
                     }
-                    $this->locks[$key] = (string) $now;
+                    $this->locks[$key] = (string) $value;
+                    $this->claims[] = $key;
+                    return 1;
+                }
+                if (str_starts_with($sql, 'UPDATE site_options') && str_contains($sql, 'OR option_value LIKE %s')) {
+                    [$value, $key] = $this->args;
+                    if (!isset($this->locks[$key])) {
+                        return 0;
+                    }
+                    $current = (string) $this->locks[$key];
+                    $cutoff = (int) $this->args[5];
+                    if (!str_ends_with($current, ':refresh') && !str_ends_with($current, ':failed') && !str_ends_with($current, ':revoked') && (int) $current > $cutoff) {
+                        return 0;
+                    }
+                    $this->locks[$key] = (string) $value;
                     $this->claims[] = $key;
                     return 1;
                 }
                 if (str_starts_with($sql, 'UPDATE site_options') && str_contains($sql, 'SUBSTRING_INDEX(option_value')) {
-                    [$now, $key, $cutoff] = $this->args;
+                    [$value, $key, $cutoff] = $this->args;
                     if (!isset($this->locks[$key]) || (int) $this->locks[$key] > $cutoff) {
                         return 0;
                     }
-                    $this->locks[$key] = (string) $now;
+                    $this->locks[$key] = (string) $value;
                     $this->claims[] = $key;
                     return 1;
                 }
@@ -1947,6 +1961,66 @@ class OIDCTokenRefreshTest extends OIDCTestCase
     }
 
     /**
+     * @dataProvider databaseLockClaimResultProvider
+     */
+    public function testDatabaseLockClaimResultsLogGenericErrorsOnly(array $queryResults, bool $expectsLog): void
+    {
+        $sentinel = 'SENTINEL_DB_ERROR_MUST_NOT_LEAK';
+        $database = Mockery::mock(\wpdb::class);
+        $database->options = 'wp_options';
+        $database->last_error = $sentinel;
+        $GLOBALS['wpdb'] = $database;
+
+        $prepared = array_map(
+            static fn (int $index): string => 'prepared claim ' . $index,
+            array_keys($queryResults)
+        );
+        $database->shouldReceive('prepare')->times(count($queryResults))->andReturn(...$prepared);
+        $database->shouldReceive('query')->times(count($queryResults))->andReturn(...$queryResults);
+        $this->token_manager->shouldNotReceive('get_refresh_token');
+        $this->client->shouldNotReceive('refresh_token');
+
+        [$result, $log] = $this->captureErrorLog(fn () => $this->refresh->refresh(123));
+
+        $this->assertTrue($result);
+        $this->assertStringNotContainsString($sentinel, $log);
+        if ($expectsLog) {
+            $this->assertNotSame('', trim($log));
+            $this->assertStringContainsStringIgnoringCase('lock', $log);
+        } else {
+            $this->assertSame('', $log);
+        }
+    }
+
+    public static function databaseLockClaimResultProvider(): array
+    {
+        return [
+            'false INSERT logs generic lock failure' => [[false], true],
+            '0 INSERT then false takeover logs generic lock failure' => [[0, false], true],
+            '0 INSERT then 0 takeover is quiet contention' => [[0, 0], false],
+        ];
+    }
+
+    public function testFailedSessionLockClaimLogsGenericErrorWithoutDatabaseDetails(): void
+    {
+        $sentinel = 'SENTINEL_SESSION_LOCK_DB_ERROR';
+        $database = Mockery::mock(\wpdb::class);
+        $database->options = 'wp_options';
+        $database->last_error = $sentinel;
+        $GLOBALS['wpdb'] = $database;
+
+        $database->shouldReceive('prepare')->once()->andReturn('prepared session lock claim');
+        $database->shouldReceive('query')->with('prepared session lock claim')->once()->andReturn(false);
+
+        [$owner, $log] = $this->captureErrorLog(fn () => $this->refresh->acquire_session_lock(123));
+
+        $this->assertNull($owner);
+        $this->assertNotSame('', trim($log));
+        $this->assertStringContainsStringIgnoringCase('lock', $log);
+        $this->assertStringNotContainsString($sentinel, $log);
+    }
+
+    /**
      * @dataProvider refreshFailureProvider
      */
     public function testRefreshFailureSessionPolicy(
@@ -2121,9 +2195,11 @@ class OIDCTokenRefreshTest extends OIDCTestCase
         $this->assertCount(2, WP_Session_Tokens::get_instance(123)->get_all());
         $this->assertSame('oidc_sessions_revoked', $this->refresh->refresh(123)->get_error_code());
         $this->assertSame([456 => [['login' => 30]]], WP_Session_Tokens::$sessions);
-        $this->assertStringEndsWith(':enforcing', (string) $GLOBALS['wpdb']->locks['oidc_refresh_lock_123']);
+        // Revocation finished: row becomes a ':revoked' tombstone (not an active
+        // ':enforcing' writer), replaceable by a future login session claim.
+        $this->assertStringEndsWith(':revoked', (string) $GLOBALS['wpdb']->locks['oidc_refresh_lock_123']);
 
-        // A later contender sees the claimed enforcement row (not ':failed')
+        // A later contender sees the tombstone (not ':failed')
         // and must not repeat revocation or token clearing on the ended user.
         $this->assertTrue($this->refresh->refresh(123));
         $this->assertSame([123], WP_Session_Tokens::$destroyed_user_ids);
@@ -2467,5 +2543,418 @@ class OIDCTokenRefreshTest extends OIDCTestCase
             'shutdown concurrent rotation' => [true, false],
             'shutdown concurrent token removal' => [true, true],
         ];
+    }
+
+    /**
+     * A sign-in completing while an old invalid_grant is in flight must fence
+     * the stale refresh out of session revocation and credential clearing.
+     */
+    public function testConcurrentSessionSignInFencesLateInvalidGrant(): void
+    {
+        $user_id = 123;
+        $key = 'oidc_refresh_lock_' . $user_id;
+        WP_Session_Tokens::$sessions = [$user_id => [['login' => 10]], 456 => [['login' => 20]]];
+
+        $this->token_manager->shouldReceive('get_refresh_token')
+            ->with($user_id)->once()->andReturn('old-refresh-token');
+        $this->token_manager->shouldNotReceive('clear_tokens');
+        $this->token_manager->shouldNotReceive('store_tokens');
+        $this->client->shouldReceive('refresh_token')
+            ->with('old-refresh-token')->once()->andReturnUsing(
+                function () use ($user_id): WP_Error {
+                    $session_owner = $this->refresh->acquire_session_lock($user_id);
+                    \PHPUnit\Framework\Assert::assertNotNull($session_owner);
+                    WP_Session_Tokens::$sessions[$user_id][] = ['login' => 11];
+                    $this->refresh->release_session_lock($user_id, $session_owner);
+
+                    return new WP_Error('invalid_grant', 'Refresh token already rotated');
+                }
+            );
+
+        $result = $this->refresh->refresh($user_id);
+
+        $this->assertInstanceOf(WP_Error::class, $result);
+        $this->assertNotSame('oidc_sessions_revoked', $result->get_error_code());
+        $this->assertSame([], WP_Session_Tokens::$destroyed_user_ids);
+        $this->assertCount(2, WP_Session_Tokens::get_instance($user_id)->get_all());
+        $this->assertCount(1, WP_Session_Tokens::get_instance(456)->get_all());
+        $this->assertArrayNotHasKey($key, $GLOBALS['wpdb']->locks);
+    }
+
+    /**
+     * A successful token response from a superseded refresh generation must
+     * never overwrite tokens stored by a newer sign-in.
+     */
+    public function testConcurrentSessionSignInFencesLateSuccessfulResponse(): void
+    {
+        $user_id = 123;
+        Functions\when('get_option')->justReturn(['enforce_refresh_token_rotation' => false]);
+        WP_Session_Tokens::$sessions = [$user_id => [['login' => 10]]];
+
+        $this->token_manager->shouldReceive('get_refresh_token')
+            ->with($user_id)->once()->andReturn('old-refresh-token');
+        $this->token_manager->shouldNotReceive('store_tokens');
+        $this->token_manager->shouldNotReceive('clear_tokens');
+        $this->client->shouldReceive('refresh_token')
+            ->with('old-refresh-token')->once()->andReturnUsing(
+                function () use ($user_id): array {
+                    $session_owner = $this->refresh->acquire_session_lock($user_id);
+                    \PHPUnit\Framework\Assert::assertNotNull($session_owner);
+                    WP_Session_Tokens::$sessions[$user_id][] = ['login' => 11];
+                    $this->refresh->release_session_lock($user_id, $session_owner);
+
+                    return ['access_token' => 'stale-access-token'];
+                }
+            );
+
+        $this->refresh->refresh($user_id);
+
+        $this->assertSame([], WP_Session_Tokens::$destroyed_user_ids);
+        $this->assertCount(2, WP_Session_Tokens::get_instance($user_id)->get_all());
+    }
+
+    /**
+     * An active HTTP refresh lease is not takeover-eligible merely because
+     * the legacy 60-second TTL window has elapsed.
+     */
+    public function testActiveRefreshStillExcludesSecondRequestAfterSixtySeconds(): void
+    {
+        $user_id = 123;
+        $key = 'oidc_refresh_lock_' . $user_id;
+        Functions\when('get_option')->justReturn(['enforce_refresh_token_rotation' => false]);
+        $second_result = null;
+        $aged_value = null;
+
+        $this->token_manager->shouldReceive('get_refresh_token')
+            ->with($user_id)->once()->andReturn('old-refresh-token');
+        $this->client->shouldReceive('refresh_token')
+            ->with('old-refresh-token')->once()->andReturnUsing(
+                function () use ($user_id, $key, &$second_result, &$aged_value): array {
+                    $current = (string) $GLOBALS['wpdb']->locks[$key];
+                    $colon = strpos($current, ':');
+                    \PHPUnit\Framework\Assert::assertNotFalse($colon);
+                    // Age the numeric timestamp prefix by 61s, preserving suffix.
+                    $aged_value = ((int) substr($current, 0, $colon) - 61) . substr($current, $colon);
+                    $GLOBALS['wpdb']->locks[$key] = $aged_value;
+
+                    $second_result = $this->refresh->refresh($user_id);
+                    \PHPUnit\Framework\Assert::assertSame(
+                        $aged_value,
+                        $GLOBALS['wpdb']->locks[$key] ?? null
+                    );
+
+                    return ['access_token' => 'new-access-token'];
+                }
+            );
+        $this->token_manager->shouldReceive('store_tokens')->zeroOrMoreTimes()->andReturn(true);
+
+        $this->refresh->refresh($user_id);
+
+        $this->assertTrue($second_result);
+        $this->assertStringEndsWith(':refresh', (string) $aged_value);
+    }
+
+    /**
+     * An owner whose claim was lost while validating tokens must never store.
+     */
+    public function testOwnerLosingClaimDuringValidationNeverStores(): void
+    {
+        $user_id = 123;
+        $key = 'oidc_refresh_lock_' . $user_id;
+        Functions\when('get_option')->justReturn(['enforce_refresh_token_rotation' => false]);
+        Functions\when('get_user_meta')->justReturn('subject-123');
+        $replacement = null;
+
+        $this->token_manager->shouldReceive('get_refresh_token')
+            ->with($user_id)->once()->andReturn('old-refresh-token');
+        $this->token_manager->shouldNotReceive('store_tokens');
+        $this->token_manager->shouldNotReceive('clear_tokens');
+        $this->client->shouldReceive('refresh_token')
+            ->with('old-refresh-token')->once()->andReturn([
+                'access_token' => 'new-access-token',
+                'id_token' => 'new-id-token',
+            ]);
+        $this->client->shouldReceive('validate_id_token')
+            ->once()->andReturnUsing(
+                function () use ($user_id, $key, &$replacement): array {
+                    // Age out our lease, then let a concurrent claimant take over.
+                    $current = (string) $GLOBALS['wpdb']->locks[$key];
+                    $colon = strpos($current, ':');
+                    $GLOBALS['wpdb']->locks[$key] = (time() - 200) . substr($current, $colon);
+                    $replacement = $this->refresh->acquire_session_lock($user_id);
+                    \PHPUnit\Framework\Assert::assertNotNull($replacement);
+
+                    return ['sub' => 'subject-123'];
+                }
+            );
+
+        $this->refresh->refresh($user_id);
+
+        $this->assertSame($replacement, $GLOBALS['wpdb']->locks[$key]);
+        $this->refresh->release_session_lock($user_id, $replacement);
+    }
+
+    /**
+     * Losing ownership while retrieving the refresh credential must abort
+     * before any HTTP token exchange.
+     */
+    public function testLosingClaimWhileRetrievingRefreshTokenSkipsHttp(): void
+    {
+        $user_id = 123;
+        $key = 'oidc_refresh_lock_' . $user_id;
+        $replacement = (string) (time() + 80) . ':fedcba9876543210:refresh';
+
+        $this->token_manager->shouldReceive('get_refresh_token')
+            ->with($user_id)->once()->andReturnUsing(
+                static function () use ($key, $replacement): string {
+                    // Simulate another owner replacing our claim mid-read.
+                    $GLOBALS['wpdb']->locks[$key] = $replacement;
+                    return 'old-refresh-token';
+                }
+            );
+        $this->client->shouldNotReceive('refresh_token');
+        $this->token_manager->shouldNotReceive('store_tokens');
+        $this->token_manager->shouldNotReceive('clear_tokens');
+
+        $this->refresh->refresh($user_id);
+
+        $this->assertSame($replacement, $GLOBALS['wpdb']->locks[$key]);
+        $this->assertSame([], WP_Session_Tokens::$destroyed_user_ids);
+    }
+
+    /**
+     * Session claims never supersede an active session writer or a refresh
+     * already in its exclusive commit/enforcement phase.
+     */
+    public function testBusySessionWriterAndEnforcingRowCannotBeSuperseded(): void
+    {
+        $user_id = 123;
+        $key = 'oidc_refresh_lock_' . $user_id;
+
+        $first = $this->refresh->acquire_session_lock($user_id);
+        $this->assertNotNull($first);
+        $this->assertNull($this->refresh->acquire_session_lock($user_id));
+        $this->refresh->release_session_lock($user_id, $first);
+
+        $enforcing = (string) (time() + 80) . ':0123456789abcdef:enforcing';
+        $GLOBALS['wpdb']->locks[$key] = $enforcing;
+        $this->assertNull($this->refresh->acquire_session_lock($user_id));
+        $this->assertSame($enforcing, $GLOBALS['wpdb']->locks[$key]);
+    }
+
+    /**
+     * Claim tokens are unique even within one second, and releasing an old
+     * or wrong owner token never removes a live replacement's claim.
+     */
+    public function testSameSecondReplacementAndReleaseSafety(): void
+    {
+        $user_id = 123;
+        $key = 'oidc_refresh_lock_' . $user_id;
+
+        $owner1 = $this->refresh->acquire_session_lock($user_id);
+        $this->assertNotNull($owner1);
+
+        $this->refresh->release_session_lock($user_id, 'not-the-current-owner');
+        $this->assertArrayHasKey($key, $GLOBALS['wpdb']->locks);
+
+        $this->refresh->release_session_lock($user_id, $owner1);
+        $this->assertArrayNotHasKey($key, $GLOBALS['wpdb']->locks);
+
+        $owner2 = $this->refresh->acquire_session_lock($user_id);
+        $this->assertNotNull($owner2);
+        $this->assertNotSame($owner1, $owner2);
+
+        // Releasing the superseded owner again must leave $owner2's row intact.
+        $this->refresh->release_session_lock($user_id, $owner1);
+        $this->assertSame($owner2, $GLOBALS['wpdb']->locks[$key]);
+
+        $this->refresh->release_session_lock($user_id, $owner2);
+        $this->assertArrayNotHasKey($key, $GLOBALS['wpdb']->locks);
+    }
+
+    /**
+     * A failed-refresh retry cooldown yields immediately to a session claim,
+     * and the claim blocks concurrent refreshes until released.
+     */
+    public function testSessionClaimSupersedesFailedCooldown(): void
+    {
+        $user_id = 123;
+        $key = 'oidc_refresh_lock_' . $user_id;
+        Functions\when('get_option')->justReturn([]);
+
+        $this->token_manager->shouldReceive('get_refresh_token')
+            ->with($user_id)->once()->andReturn('old-refresh-token');
+        $this->client->shouldReceive('refresh_token')
+            ->with('old-refresh-token')->once()->andReturn(new WP_Error('oidc_error', 'IdP temporarily unavailable'));
+        $this->token_manager->shouldNotReceive('clear_tokens');
+
+        $failed = $this->refresh->refresh($user_id);
+        $this->assertInstanceOf(WP_Error::class, $failed);
+        $this->assertStringEndsWith(':failed', (string) $GLOBALS['wpdb']->locks[$key]);
+
+        $session_owner = $this->refresh->acquire_session_lock($user_id);
+        $this->assertNotNull($session_owner);
+        $this->assertStringNotContainsString(':failed', (string) $GLOBALS['wpdb']->locks[$key]);
+
+        // Cooldown was superseded and the session writer is active: no new refresh.
+        $this->assertTrue($this->refresh->refresh($user_id));
+        $this->refresh->release_session_lock($user_id, $session_owner);
+        $this->assertArrayNotHasKey($key, $GLOBALS['wpdb']->locks);
+    }
+
+    /**
+     * A crashed owner's stale lease must be reclaimable by a session lock even
+     * when abandoned in exclusive or non-standard suffix phases (no permanent
+     * login lockout); fresh rows in those phases stay protected.
+     *
+     * @dataProvider staleSessionTakeoverProvider
+     */
+    public function testSessionLockRecoversStalePhaseAndLegacyRows(string $suffix): void
+    {
+        $user_id = 123;
+        $key = 'oidc_refresh_lock_' . $user_id;
+        $prefix = (string) (time() - OIDC_Token_Refresh::REFRESH_LOCK_TTL - 10);
+        $GLOBALS['wpdb']->locks[$key] = $suffix === '' ? $prefix : $prefix . ':' . bin2hex(random_bytes(4)) . $suffix;
+
+        $owner = $this->refresh->acquire_session_lock($user_id);
+        $this->assertNotNull($owner);
+        $this->assertStringEndsWith(':session', (string) $GLOBALS['wpdb']->locks[$key]);
+        $this->refresh->release_session_lock($user_id, $owner);
+        $this->assertArrayNotHasKey($key, $GLOBALS['wpdb']->locks);
+    }
+
+    public static function staleSessionTakeoverProvider(): array
+    {
+        return [
+            'abandoned reading' => [':reading'],
+            'abandoned session' => [':session'],
+            'abandoned enforcing' => [':enforcing'],
+            'legacy numeric' => [''],
+        ];
+    }
+
+    public function testSessionLockStillProtectsFreshExclusiveAndLegacyRows(): void
+    {
+        $key = 'oidc_refresh_lock_123';
+        foreach ([(string) time() . ':abc:enforcing', (string) time() . ':abc:reading', (string) (time() - 10)] as $fresh) {
+            $GLOBALS['wpdb']->locks[$key] = $fresh;
+            $this->assertNull($this->refresh->acquire_session_lock(123));
+            $this->assertSame($fresh, $GLOBALS['wpdb']->locks[$key]);
+        }
+    }
+
+    public function testMissingDatabaseSessionLockIsSafeNoOp(): void
+    {
+        $GLOBALS['wpdb'] = null;
+        $this->assertNull($this->refresh->acquire_session_lock(123));
+        $this->refresh->release_session_lock(123, 'any-owner');
+        $this->assertTrue(true);
+    }
+
+    /**
+     * @dataProvider sessionTakeoverDbResultProvider
+     */
+    public function testSessionTakeoverStrictFalseVsZeroLogging(array $results, bool $expectsLog): void
+    {
+        $database = Mockery::mock(\wpdb::class);
+        $database->options = 'wp_options';
+        $GLOBALS['wpdb'] = $database;
+        $database->shouldReceive('prepare')->times(count($results))->andReturn('prepared');
+        $database->shouldReceive('query')->times(count($results))->andReturn(...$results);
+
+        [$owner, $log] = $this->captureErrorLog(fn () => $this->refresh->acquire_session_lock(123));
+
+        $this->assertNull($owner);
+        $this->assertSessionLockLog($log, $expectsLog);
+    }
+
+    public static function sessionTakeoverDbResultProvider(): array
+    {
+        return [
+            'takeover false logs' => [[0, false], true],
+            'takeover zero contention retries quietly' => [array_fill(0, 12, 0), false],
+        ];
+    }
+
+    public function testTransitionRefreshLockStrictFalseVsZeroLogging(): void
+    {
+        $method = new \ReflectionMethod(OIDC_Token_Refresh::class, 'transition_refresh_lock');
+        foreach ([[false, true], [0, false]] as [$result, $expectsLog]) {
+            $database = Mockery::mock(\wpdb::class);
+            $database->options = 'wp_options';
+            $GLOBALS['wpdb'] = $database;
+            $database->shouldReceive('prepare')->once()->andReturn('prepared cas');
+            $database->shouldReceive('query')->once()->with('prepared cas')->andReturn($result);
+
+            [$ok, $log] = $this->captureErrorLog(fn () => $method->invoke($this->refresh, 123, 'old', 'new'));
+            $this->assertFalse($ok);
+            $this->assertSessionLockLog($log, $expectsLog);
+        }
+    }
+
+    /**
+     * @dataProvider overdueClaimDbResultProvider
+     */
+    public function testOverdueDeadlineClaimStrictFalseVsZeroLogging(int|false $claimResult, bool $expectsLog): void
+    {
+        $database = Mockery::mock(\wpdb::class);
+        $database->options = 'wp_options';
+        $GLOBALS['wpdb'] = $database;
+        // INSERT 0, stale takeover 0, overdue :failed claim $claimResult.
+        $database->shouldReceive('prepare')->times(3)->andReturn('prepared');
+        $database->shouldReceive('query')->times(3)->andReturn(0, 0, $claimResult);
+        $this->token_manager->shouldReceive('get_expiration_time')->with(123)->andReturn(time() - 7200);
+        $this->token_manager->shouldNotReceive('clear_tokens');
+
+        [$result, $log] = $this->captureErrorLog(fn () => $this->refresh->refresh(123));
+        $this->assertTrue($result);
+        $this->assertSessionLockLog($log, $expectsLog);
+    }
+
+    public static function overdueClaimDbResultProvider(): array
+    {
+        return [
+            'false overdue claim logs' => [false, true],
+            'zero overdue claim is quiet contention' => [0, false],
+        ];
+    }
+
+    public function testReleaseSessionLockStrictFalseVsZeroLogging(): void
+    {
+        foreach ([[false, true], [0, false]] as [$dbResult, $expectsLog]) {
+            $database = Mockery::mock(\wpdb::class);
+            $database->options = 'wp_options';
+            $GLOBALS['wpdb'] = $database;
+            $database->shouldReceive('prepare')->once()->andReturn('prepared');
+            $database->shouldReceive('query')->once()->andReturn($dbResult);
+
+            [, $log] = $this->captureErrorLog(fn () => $this->refresh->release_session_lock(123, 'owner'));
+            $this->assertSessionLockLog($log, $expectsLog);
+        }
+    }
+
+    private function captureErrorLog(callable $callback): array
+    {
+        $logFile = tempnam(sys_get_temp_dir(), 'oidc-lock-log-');
+        $this->assertNotFalse($logFile);
+        $previousLog = ini_set('error_log', $logFile);
+        try {
+            $return = $callback();
+            $log = file_get_contents($logFile);
+        } finally {
+            ini_set('error_log', $previousLog);
+            unlink($logFile);
+        }
+        return [$return, is_string($log) ? $log : ''];
+    }
+
+    private function assertSessionLockLog(string $log, bool $expectsLog): void
+    {
+        $this->assertStringNotContainsString('SENTINEL', $log);
+        if ($expectsLog) {
+            $this->assertStringContainsStringIgnoringCase('lock', $log);
+        } else {
+            $this->assertSame('', $log);
+        }
     }
 }

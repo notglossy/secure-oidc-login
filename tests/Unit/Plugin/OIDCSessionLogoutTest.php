@@ -314,6 +314,298 @@ class OIDCSessionLogoutTest extends OIDCTestCase
         $this->assertSame([42], WP_Session_Tokens::$destroyed_user_ids);
     }
 
+    private function invokeEstablishLoginSession(array $tokensToStore, bool $remember = true): string
+    {
+        $user = new \WP_User(42, 'alice', 'alice@example.com');
+        $method = (new ReflectionClass(Secure_OIDC_Login::class))->getMethod('establish_login_session');
+        return $method->invoke($this->plugin, $user, $tokensToStore, [], $remember);
+    }
+
+    private function setTokenRefresh(object $refresh): void
+    {
+        (new ReflectionClass(Secure_OIDC_Login::class))
+            ->getProperty('token_refresh')
+            ->setValue($this->plugin, $refresh);
+    }
+
+    public function testLoginCriticalSectionHoldsLockThroughWritesAndCookieThenReleases(): void
+    {
+        $held = false;
+        $cookieCalled = false;
+
+        $refresh = Mockery::mock(OIDC_Token_Refresh::class);
+        $refresh->shouldReceive('acquire_session_lock')->once()->with(42)
+            ->andReturnUsing(function () use (&$held) {
+                $held = true;
+                return 'owner-login-1';
+            });
+        $refresh->shouldReceive('release_session_lock')->once()->with(42, 'owner-login-1')
+            ->andReturnUsing(function () use (&$held) {
+                $this->assertTrue($held);
+                $held = false;
+            });
+        $this->setTokenRefresh($refresh);
+
+        Functions\expect('wp_set_current_user')->once()->with(42);
+        Functions\when('wp_set_auth_cookie')->alias(function ($id, $remember) use (&$held, &$cookieCalled) {
+            $this->assertTrue($held, 'Auth cookie must be set under the session claim');
+            $this->assertSame(42, $id);
+            $this->assertTrue($remember);
+            $this->assertSame('new-access', $this->manager->get_access_token(42));
+            $cookieCalled = true;
+            return true;
+        });
+
+        $result = $this->invokeEstablishLoginSession([
+            'access_token' => 'new-access',
+            'id_token' => 'new-id',
+            'refresh_token' => 'new-refresh',
+            'expires_in' => 3600,
+        ]);
+
+        $this->assertSame('', $result);
+        $this->assertFalse($held);
+        $this->assertTrue($cookieCalled);
+        $this->assertSame('new-access', $this->manager->get_access_token(42));
+    }
+
+    public function testLoginContentionRefusesWithoutCredentialOrCookieWrites(): void
+    {
+        $before = $this->meta[42];
+        $refresh = Mockery::mock(OIDC_Token_Refresh::class);
+        $refresh->shouldReceive('acquire_session_lock')->once()->with(42)->andReturn(null);
+        $refresh->shouldReceive('release_session_lock')->never();
+        $this->setTokenRefresh($refresh);
+
+        Functions\expect('wp_set_auth_cookie')->never();
+        Functions\expect('wp_set_current_user')->never();
+
+        $result = $this->invokeEstablishLoginSession(['access_token' => 'should-not-store']);
+
+        $this->assertSame('rate_limited', $result);
+        $this->assertNotSame('', \Secure_OIDC_Login::get_error_message($result));
+        $this->assertSame($before, $this->meta[42]);
+    }
+
+    public function testLoginStorageFailureReleasesLockBeforeCallerErrorHandling(): void
+    {
+        $held = false;
+        $before = $this->meta[42];
+        $manager = Mockery::mock(OIDC_Token_Manager::class)->makePartial();
+        $manager->shouldReceive('store_tokens')->once()->andReturnUsing(function () use (&$held) {
+            $this->assertTrue($held);
+            return new WP_Error('oidc_encryption_failed', 'Encryption failed');
+        });
+        (new ReflectionClass(Secure_OIDC_Login::class))
+            ->getProperty('token_manager')->setValue($this->plugin, $manager);
+
+        $refresh = Mockery::mock(OIDC_Token_Refresh::class);
+        $refresh->shouldReceive('acquire_session_lock')->once()->andReturnUsing(function () use (&$held) {
+            $held = true;
+            return 'owner-fail';
+        });
+        $refresh->shouldReceive('release_session_lock')->once()->with(42, 'owner-fail')
+            ->andReturnUsing(function () use (&$held) {
+                $this->assertTrue($held);
+                $held = false;
+            });
+        $this->setTokenRefresh($refresh);
+
+        Functions\expect('wp_set_auth_cookie')->never();
+        $log = tmpfile();
+        ini_set('error_log', stream_get_meta_data($log)['uri']);
+        $result = $this->invokeEstablishLoginSession(['access_token' => 'new-access']);
+        ini_set('error_log', '');
+
+        $this->assertSame('token_storage_failed', $result);
+        $this->assertFalse($held, 'Lock must be released before handle_error redirect');
+        $this->assertSame($before, $this->meta[42], 'Failed store must not delete prior refresh credentials');
+        $this->assertSame('refresh_token_value', $this->manager->get_refresh_token(42));
+        fclose($log);
+    }
+
+    public function testLastOrdinaryLogoutClearsPartialTokenLeftovers(): void
+    {
+        $this->meta[42] = [
+            OIDC_Token_Manager::META_EXPIRES_AT => time() - 10,
+            OIDC_Token_Manager::META_REFRESH_TOKEN_HASH => str_repeat('a', 64),
+        ];
+
+        $this->plugin->handle_logout(42);
+
+        $this->assertSame([], $this->meta[42]);
+    }
+
+    public function testLoginWithoutNewRefreshTokenDropsStaleStoredRefreshToken(): void
+    {
+        $refresh = Mockery::mock(OIDC_Token_Refresh::class);
+        $refresh->shouldReceive('acquire_session_lock')->once()->andReturn('owner-no-rt');
+        $refresh->shouldReceive('release_session_lock')->once()->with(42, 'owner-no-rt');
+        $this->setTokenRefresh($refresh);
+        Functions\when('wp_set_current_user')->justReturn(null);
+        Functions\when('wp_set_auth_cookie')->justReturn(true);
+
+        $this->assertTrue($this->manager->has_refresh_token(42));
+        $result = $this->invokeEstablishLoginSession([
+            'access_token' => 'fresh-access',
+            'id_token' => 'fresh-id',
+            'expires_in' => 3600,
+        ], false);
+
+        $this->assertSame('', $result);
+        $this->assertFalse($this->manager->has_refresh_token(42));
+        $this->assertTrue(is_wp_error($this->manager->get_refresh_token(42)));
+        $this->assertSame('fresh-access', $this->manager->get_access_token(42));
+    }
+
+    public function testLogoutSkipsLockAndKeepsTokensWhenOtherSessionsRemain(): void
+    {
+        WP_Session_Tokens::$sessions[42] = [['expiration' => time() + 3600]];
+        $before = $this->meta[42];
+        $refresh = Mockery::mock(OIDC_Token_Refresh::class);
+        $refresh->shouldReceive('acquire_session_lock')->never();
+        $refresh->shouldReceive('release_session_lock')->never();
+        $this->setTokenRefresh($refresh);
+
+        $this->plugin->handle_logout(42);
+
+        $this->assertSame($before, $this->meta[42]);
+    }
+
+    public function testLogoutRechecksSessionsUnderClaimBeforeClearing(): void
+    {
+        $held = false;
+        $deletedCount = 0;
+        Functions\when('delete_user_meta')->alias(function ($userId, $key) use (&$held, &$deletedCount) {
+            $this->assertTrue($held, 'Shared tokens cleared only under session claim');
+            ++$deletedCount;
+            unset($this->meta[$userId][$key]);
+            return true;
+        });
+
+        $refresh = Mockery::mock(OIDC_Token_Refresh::class);
+        $refresh->shouldReceive('acquire_session_lock')->once()->with(42)->andReturnUsing(function () use (&$held) {
+            $held = true;
+            return 'owner-logout';
+        });
+        $refresh->shouldReceive('release_session_lock')->once()->with(42, 'owner-logout')
+            ->andReturnUsing(function () use (&$held) {
+                $this->assertTrue($held);
+                $held = false;
+            });
+        $this->setTokenRefresh($refresh);
+
+        $this->plugin->handle_logout(42);
+
+        $this->assertGreaterThan(0, $deletedCount);
+        $this->assertFalse($held);
+        $this->assertSame([], $this->meta[42]);
+    }
+
+    public function testLogoutLastSessionRecheckFindsNewSessionAndKeepsTokens(): void
+    {
+        $before = $this->meta[42];
+        $refresh = Mockery::mock(OIDC_Token_Refresh::class);
+        $refresh->shouldReceive('acquire_session_lock')->once()->with(42)
+            ->andReturnUsing(function () {
+                // A concurrent browser signs in while this logout waits on the lock.
+                WP_Session_Tokens::$sessions[42] = [['expiration' => time() + 3600]];
+                return 'owner-recheck';
+            });
+        $refresh->shouldReceive('release_session_lock')->once()->with(42, 'owner-recheck');
+        $this->setTokenRefresh($refresh);
+
+        $this->plugin->handle_logout(42);
+
+        $this->assertSame($before, $this->meta[42]);
+    }
+
+    public function testLogoutContentionAvoidsUnguardedClearAndStillRedirectsWithSloHint(): void
+    {
+        $before = $this->meta[42];
+        Functions\when('get_option')->justReturn([
+            'enable_single_logout' => true,
+            'end_session_endpoint' => 'https://idp.example.com/logout',
+            'client_id' => 'test-client',
+        ]);
+        Functions\when('home_url')->justReturn('https://site.example.com/');
+
+        $refresh = Mockery::mock(OIDC_Token_Refresh::class);
+        $refresh->shouldReceive('acquire_session_lock')->once()->with(42)->andReturn(null);
+        $refresh->shouldReceive('release_session_lock')->never();
+        $this->setTokenRefresh($refresh);
+
+        $redirect = new RuntimeException('SLO redirect intercepted');
+        $capturedUrl = null;
+        Functions\when('wp_redirect')->alias(function ($url) use ($redirect, &$capturedUrl) {
+            $capturedUrl = $url;
+            throw $redirect;
+        });
+
+        try {
+            $this->plugin->handle_logout(42);
+            $this->fail('Expected IdP logout redirect');
+        } catch (RuntimeException $exception) {
+            $this->assertSame($redirect, $exception);
+        }
+
+        parse_str((string) parse_url((string) $capturedUrl, PHP_URL_QUERY), $params);
+        $this->assertSame($this->getSampleTokenResponse()['id_token'], $params['id_token_hint']);
+        $this->assertSame($before, $this->meta[42], 'Contended logout must not clear tokens unguarded');
+    }
+
+    public function testRevokedSessionsSkipRedundantClearAndStillUseRevocationHintAfterRelease(): void
+    {
+        Functions\when('get_option')->justReturn([
+            'enable_single_logout' => true,
+            'end_session_endpoint' => 'https://idp.example.com/logout',
+        ]);
+        Functions\when('home_url')->justReturn('https://site.example.com/');
+        $this->manager->clear_tokens(42);
+
+        $manager = Mockery::mock(OIDC_Token_Manager::class)->makePartial();
+        $manager->shouldReceive('clear_tokens')->never();
+        (new ReflectionClass(Secure_OIDC_Login::class))
+            ->getProperty('token_manager')->setValue($this->plugin, $manager);
+
+        $held = false;
+        $refresh = Mockery::mock(OIDC_Token_Refresh::class);
+        $refresh->shouldReceive('acquire_session_lock')->once()->andReturnUsing(function () use (&$held) {
+            $held = true;
+            return 'owner-revoked';
+        });
+        $refresh->shouldReceive('release_session_lock')->once()->with(42, 'owner-revoked')
+            ->andReturnUsing(function () use (&$held) {
+                $held = false;
+            });
+        $this->setTokenRefresh($refresh);
+
+        $reflection = new ReflectionClass(Secure_OIDC_Login::class);
+        $prop = $reflection->getProperty('revocation_id_tokens');
+        $prop->setValue($this->plugin, [42 => 'handoff-id-token']);
+        $reflection->getProperty('revocation_logouts')->setValue($this->plugin, [42 => true]);
+
+        $redirect = new RuntimeException('Redirect intercepted');
+        $capturedUrl = null;
+        Functions\when('wp_redirect')->alias(function ($url) use ($redirect, &$capturedUrl, &$held) {
+            $this->assertFalse($held, 'Lock must never be held across logout redirect');
+            $capturedUrl = $url;
+            throw $redirect;
+        });
+
+        try {
+            $this->plugin->handle_logout(42);
+            $this->fail('Expected IdP logout redirect');
+        } catch (RuntimeException $exception) {
+            $this->assertSame($redirect, $exception);
+        }
+
+        parse_str((string) parse_url((string) $capturedUrl, PHP_URL_QUERY), $params);
+        $this->assertSame('handoff-id-token', $params['id_token_hint']);
+        $this->assertFalse($held);
+        $this->assertSame([], $prop->getValue($this->plugin));
+    }
+
     private function stubActionBus(): void
     {
         Functions\when('add_action')->alias(function ($hook, $callback, $priority = 10, $accepted = 1) {

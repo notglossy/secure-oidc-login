@@ -199,6 +199,13 @@ class Secure_OIDC_Login {
 	 */
 	private array $revocation_id_tokens = array();
 
+	/**
+	 * Request-local users whose wp_logout follows session revocation.
+	 *
+	 * @var array<int, bool>
+	 */
+	private array $revocation_logouts = array();
+
 	/** @var OIDC_Native_Login_Guard Decides which password logins may proceed */
 	private $native_login_guard;
 
@@ -970,23 +977,6 @@ class Secure_OIDC_Login {
 			$tokens_to_store['refresh_token'] = $tokens['refresh_token'];
 		}
 
-		// Store tokens using the token manager (handles encryption)
-		$store_result = $this->token_manager->store_tokens( $user->ID, $tokens_to_store );
-		if ( is_wp_error( $store_result ) ) {
-			// SECURITY: Fail authentication if encryption fails - never store plaintext tokens
-			OIDC_Token_Crypto::log_error( 'Token storage failed: ' . $store_result->get_error_message() );
-			$this->handle_error( 'token_storage_failed' );
-			return;
-		}
-
-		// Record the IdP session ID (sid claim) so a back-channel logout token
-		// carrying only sid can be mapped back to this user.
-		OIDC_Backchannel_Logout::store_session_id( $user->ID, $id_token_claims );
-
-		// Clear rate limits on successful authentication
-		$this->rate_limiter->clear_limit( 'callback' );
-		$this->rate_limiter->clear_limit( 'login' );
-
 		// Establish WordPress session. "Remember" controls the auth cookie lifetime:
 		// enabled (default) gives WordPress's 14-day persistent cookie, disabled gives
 		// a session cookie that aligns the WP session more closely with the IdP session.
@@ -1001,8 +991,21 @@ class Secure_OIDC_Login {
 		 */
 		$remember = (bool) apply_filters( 'secure_oidc_login_remember_user', $remember, $user, $id_token_claims );
 
-		wp_set_current_user( $user->ID );
-		wp_set_auth_cookie( $user->ID, $remember );
+		// Hold the per-user session claim across all credential writes and auth
+		// cookie creation. It is released before handle_error() or wp_login.
+		$login_error = $this->establish_login_session( $user, $tokens_to_store, $id_token_claims, $remember );
+		if ( '' !== $login_error ) {
+			$this->handle_error(
+				$login_error,
+				'token_storage_failed' === $login_error ? '' : 'Session claim contended during sign-in.'
+			);
+			return;
+		}
+
+		// Clear rate limits on successful authentication
+		$this->rate_limiter->clear_limit( 'callback' );
+		$this->rate_limiter->clear_limit( 'login' );
+
 		do_action( 'wp_login', $user->user_login, $user );
 
 		// Redirect to requested page or admin dashboard
@@ -1032,6 +1035,53 @@ class Secure_OIDC_Login {
 	}
 
 	/**
+	 * Persist OIDC credentials and set the auth cookie under the session claim.
+	 *
+	 * Never calls handle_error() or fires wp_login inside the lock: callers run
+	 * both only after this method's finally block has released the claim.
+	 *
+	 * @param WP_User              $user            The user signing in.
+	 * @param array<string, mixed> $tokens_to_store Tokens prepared for storage.
+	 * @param array<string, mixed> $id_token_claims Validated ID token claims.
+	 * @param bool                 $remember        Whether to set a persistent cookie.
+	 * @return string Empty string on success, or an existing login error code.
+	 */
+	private function establish_login_session( WP_User $user, array $tokens_to_store, array $id_token_claims, bool $remember ): string {
+		$user_id = (int) $user->ID;
+		$owner   = $this->token_refresh->acquire_session_lock( $user_id );
+		if ( null === $owner ) {
+			return 'rate_limited';
+		}
+
+		try {
+			$store_result = $this->token_manager->store_tokens( $user_id, $tokens_to_store );
+			if ( is_wp_error( $store_result ) ) {
+				// SECURITY: Fail authentication if encryption fails - never store plaintext tokens
+				OIDC_Token_Crypto::log_error( 'Token storage failed: ' . $store_result->get_error_message() );
+				return 'token_storage_failed';
+			}
+
+			// store_tokens() only writes meta keys present in its argument. Once the
+			// new credentials are stored, drop any previous refresh token when this
+			// sign-in has none so later refreshes cannot replay a superseded grant.
+			if ( empty( $tokens_to_store['refresh_token'] ) ) {
+				delete_user_meta( $user_id, OIDC_Token_Manager::META_REFRESH_TOKEN );
+				delete_user_meta( $user_id, OIDC_Token_Manager::META_REFRESH_TOKEN_HASH );
+			}
+
+			// Record the IdP session ID (sid claim) so a back-channel logout token
+			// carrying only sid can be mapped back to this user.
+			OIDC_Backchannel_Logout::store_session_id( $user_id, $id_token_claims );
+
+			wp_set_current_user( $user_id );
+			wp_set_auth_cookie( $user_id, $remember );
+			return '';
+		} finally {
+			$this->token_refresh->release_session_lock( $user_id, $owner );
+		}
+	}
+
+	/**
 	 * Handle user logout, optionally performing single logout with the IdP.
 	 *
 	 * WordPress has already removed the browser's session when wp_logout
@@ -1053,28 +1103,39 @@ class Secure_OIDC_Login {
 
 		// Get settings with environment variable support
 		$end_session_endpoint = self::get_setting( 'end_session_endpoint', $options );
+		$slo_enabled          = ! empty( $end_session_endpoint ) && self::get_bool_setting( 'enable_single_logout', $options );
 
 		// Consume any handoff from session revocation so it cannot be reused.
 		$handoff_id_token = $this->revocation_id_tokens[ $user_id ] ?? '';
 		unset( $this->revocation_id_tokens[ $user_id ] );
 
-		// Get ID token before clearing (needed for single logout)
-		$id_token = '';
-		if ( ! empty( $end_session_endpoint ) && self::get_bool_setting( 'enable_single_logout', $options ) ) {
-			if ( '' !== $handoff_id_token ) {
-				$id_token = $handoff_id_token;
-			} else {
-				$maybe_id_token = $this->token_manager->get_id_token( $user_id );
-				if ( ! is_wp_error( $maybe_id_token ) ) {
-					$id_token = $maybe_id_token;
-				} else {
-					OIDC_Token_Crypto::log_error( 'ID token retrieval failed during logout: ' . $maybe_id_token->get_error_message() );
-				}
-			}
+		// Bypass cached user_meta so session-token state is current before deciding
+		// whether this was the last browser session.
+		wp_cache_delete( $user_id, 'user_meta' );
+
+		// Acquire the claim only when this looks like the last browser session.
+		$owner = null;
+		if ( empty( WP_Session_Tokens::get_instance( $user_id )->get_all() ) ) {
+			$owner = $this->token_refresh->acquire_session_lock( $user_id );
 		}
 
-		if ( empty( WP_Session_Tokens::get_instance( $user_id )->get_all() ) ) {
-			$this->token_manager->clear_tokens( $user_id );
+		$id_token = '';
+		try {
+			if ( $slo_enabled ) {
+				// Non-mutating hint read: safe even when contended or other sessions remain.
+				$id_token = $this->resolve_logout_id_token( $user_id, $handoff_id_token );
+			}
+
+			// Only clear under the claim when no session was established meanwhile.
+			// Revocation already cleared shared credentials; skip redundant work.
+			if ( null !== $owner && ! isset( $this->revocation_logouts[ $user_id ] )
+				&& empty( WP_Session_Tokens::get_instance( $user_id )->get_all() ) ) {
+				$this->token_manager->clear_tokens( $user_id );
+			}
+		} finally {
+			if ( null !== $owner ) {
+				$this->token_refresh->release_session_lock( $user_id, $owner );
+			}
 		}
 
 		// Redirect to IdP logout if single logout is enabled
@@ -1096,6 +1157,29 @@ class Secure_OIDC_Login {
 			wp_redirect( $logout_url ); // phpcs:ignore WordPress.Security.SafeRedirect.wp_redirect_wp_redirect -- Redirect to the external IdP end-session endpoint; wp_safe_redirect() would reject the off-site host.
 			exit;
 		}
+	}
+
+	/**
+	 * Resolve the id_token_hint for RP-initiated logout from handoff or storage.
+	 *
+	 * @param int    $user_id         The user logging out.
+	 * @param string $handoff_id_token Request-local ID token captured before revocation.
+	 * @return string The hint token, or empty string when unavailable.
+	 */
+	private function resolve_logout_id_token( int $user_id, string $handoff_id_token ): string {
+		if ( '' !== $handoff_id_token ) {
+			return $handoff_id_token;
+		}
+
+		$maybe_id_token = $this->token_manager->get_id_token( $user_id );
+		if ( ! is_wp_error( $maybe_id_token ) ) {
+			return $maybe_id_token;
+		}
+
+		if ( 'oidc_token_not_found' !== $maybe_id_token->get_error_code() ) {
+			OIDC_Token_Crypto::log_error( 'ID token retrieval failed during logout: ' . $maybe_id_token->get_error_message() );
+		}
+		return '';
 	}
 
 	/**
@@ -1153,7 +1237,12 @@ class Secure_OIDC_Login {
 
 		// Refresh already destroyed the server-side sessions. Clear this browser's cookie too.
 		if ( is_wp_error( $result ) && 'oidc_sessions_revoked' === $result->get_error_code() ) {
-			wp_logout();
+			$this->revocation_logouts[ $user_id ] = true;
+			try {
+				wp_logout();
+			} finally {
+				unset( $this->revocation_logouts[ $user_id ] );
+			}
 			wp_safe_redirect( wp_login_url() );
 			exit;
 		}

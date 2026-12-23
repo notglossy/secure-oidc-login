@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - An unknown `kid` or invalid signature now triggers one verification retry with fresh keys when the cooldown allows. All JWKS fetches share a site-wide 60-second cooldown, including requests with an empty cache and failed fetches. Cached keys remain usable during the cooldown.
 - Signing out of one browser keeps shared tokens while other WordPress sessions remain, so those sessions still get refresh checks. Single Logout still sends the available `id_token_hint`.
+- A late refresh response or simultaneous logout no longer overwrites or clears the tokens from a newer sign-in.
 
 ### Upgrade notes
 - Before upgrading, check that your provider includes a matching `kid` in ID tokens and, if enabled, back-channel logout tokens. If it is missing, configure the provider to include it or contact your provider before upgrading. Verify another way to sign in as an administrator. See [JWKS Caching and Key Rotation](README.md#jwks-caching-and-key-rotation).

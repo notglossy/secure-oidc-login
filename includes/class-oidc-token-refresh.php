@@ -49,18 +49,26 @@ class OIDC_Token_Refresh {
 	const MAX_REFRESH_BUFFER = 3600;
 
 	/**
-	 * Lifetime of the per-user refresh lock in seconds.
-	 *
-	 * Must outlive the IdP round trip so a second concurrent request cannot
-	 * reacquire the lock and replay the same refresh token while the first
-	 * request is still in flight (rotation-enforcing IdPs revoke the family
-	 * on reuse). Covers the max configurable HTTP timeout (30 s) plus a
-	 * margin; short enough that a failed refresh can be retried promptly
-	 * without hammering the IdP.
+	 * Staleness cutoff window in seconds, subtracted from time() when
+	 * comparing a lock row's leading timestamp prefix. Also sets how long a
+	 * ':failed' retry cooldown throttles contenders before they may retry.
 	 *
 	 * @var int
 	 */
 	const REFRESH_LOCK_TTL = 60;
+
+	/**
+	 * Offset added to time() for the lease-expiry prefix on active lock rows.
+	 *
+	 * Stale takeover compares the stored prefix against time() - REFRESH_LOCK_TTL,
+	 * so total lease lifetime from acquisition is offset + REFRESH_LOCK_TTL =
+	 * 2 * MAX_HTTP_TIMEOUT + 20 = 80 seconds: long enough to cover two max-length
+	 * IdP HTTP round trips (30 s each) plus a margin without letting a crashed
+	 * owner's row lock out logins or refreshes permanently.
+	 *
+	 * @var int
+	 */
+	private const REFRESH_LEASE_OFFSET = 2 * OIDC_Client::MAX_HTTP_TIMEOUT + 20 - self::REFRESH_LOCK_TTL;
 
 	/**
 	 * Option-name prefix for the per-user refresh lock.
@@ -142,6 +150,83 @@ class OIDC_Token_Refresh {
 
 		// Token needs refresh
 		return $this->perform_refresh( $user_id, true );
+	}
+
+	/**
+	 * Acquire the per-user session claim shared by login and logout.
+	 *
+	 * Atomically takes over an in-flight HTTP refresh (':refresh'), retry
+	 * cooldown (':failed'), completed revocation tombstone (':revoked') or
+	 * any stale row past the refresh staleness cutoff (abandoned ':reading',
+	 * ':session', ':enforcing' or legacy numeric rows), invalidating that
+	 * generation. Never replaces a live exclusive ':reading' snapshot,
+	 * ':enforcing' commit/revocation or ':session' writer.
+	 * Retries only on contention (0 affected rows), never on SQL failure.
+	 *
+	 * @param int $user_id The WordPress user ID.
+	 * @return string|null Unique owner token, or null if unavailable.
+	 */
+	public function acquire_session_lock( int $user_id ): ?string {
+		global $wpdb;
+		if ( ! is_object( $wpdb ) || empty( $wpdb->options ) || ! method_exists( $wpdb, 'prepare' ) || ! method_exists( $wpdb, 'query' ) ) {
+			return null;
+		}
+
+		$key = self::REFRESH_LOCK_PREFIX . $user_id;
+		for ( $attempt = 0; $attempt < 6; ++$attempt ) {
+			if ( 0 < $attempt ) {
+				usleep( 50000 ); // Bounded short wait: at most 250 ms total between retries.
+			}
+
+			$value   = ( time() + self::REFRESH_LEASE_OFFSET ) . ':' . bin2hex( random_bytes( 8 ) ) . ':session';
+			$claimed = $this->insert_lock_claim( $key, $value );
+			if ( false === $claimed ) {
+				$this->log_lock_error( 'Session lock insert failed' );
+				return null;
+			}
+			if ( 1 === $claimed ) {
+				wp_cache_delete( $user_id, 'user_meta' );
+				return $value;
+			}
+
+			$taken_over = $wpdb->query(
+				$wpdb->prepare(
+					"UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s AND ( option_value LIKE %s OR option_value LIKE %s OR option_value LIKE %s OR CAST(SUBSTRING_INDEX(option_value, ':', 1) AS UNSIGNED) <= %d )",
+					$value,
+					$key,
+					'%:refresh',
+					'%:failed',
+					'%:revoked',
+					time() - self::REFRESH_LOCK_TTL
+				)
+			);
+			if ( false === $taken_over ) {
+				$this->log_lock_error( 'Session lock takeover failed' );
+				return null;
+			}
+			if ( 1 === $taken_over ) {
+				wp_cache_delete( $user_id, 'user_meta' );
+				return $value;
+			}
+		}
+
+		return null;
+	}
+
+	/**
+	 * Release a session claim only if this owner still holds it.
+	 *
+	 * @param int    $user_id The WordPress user ID.
+	 * @param string $owner   Owner token returned by acquire_session_lock().
+	 * @return void
+	 */
+	public function release_session_lock( int $user_id, string $owner ): void {
+		global $wpdb;
+		if ( ! is_object( $wpdb ) || empty( $wpdb->options ) || ! method_exists( $wpdb, 'prepare' ) || ! method_exists( $wpdb, 'query' ) ) {
+			return;
+		}
+		$this->release_refresh_lock( $user_id, $owner );
+		wp_cache_delete( $user_id, 'user_meta' );
 	}
 
 	/**
@@ -293,10 +378,9 @@ class OIDC_Token_Refresh {
 				return true;
 			}
 
-			// Atomically claim only a failed retry row: an active owner's numeric
-			// value never matches. Moving off ':failed' keeps other contenders
-			// from claiming and revoking the same user a second time.
-			$claim_value = time() . ':enforcing';
+			// Atomically claim only a failed retry row. Moving off ':failed'
+			// keeps other contenders from claiming and revoking twice.
+			$claim_value = ( time() + self::REFRESH_LEASE_OFFSET ) . ':' . bin2hex( random_bytes( 8 ) ) . ':enforcing';
 			$claimed     = $wpdb->query(
 				$wpdb->prepare(
 					"UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s AND option_value LIKE %s",
@@ -305,6 +389,10 @@ class OIDC_Token_Refresh {
 					'%:failed'
 				)
 			);
+			if ( false === $claimed ) {
+				$this->log_lock_error( 'Overdue refresh lock claim failed' );
+				return true;
+			}
 			if ( 1 !== $claimed ) {
 				return true;
 			}
@@ -316,6 +404,10 @@ class OIDC_Token_Refresh {
 			$enforced = $this->enforce_session_limit( $user_id, true );
 			if ( ! is_wp_error( $enforced ) ) {
 				$this->release_refresh_lock( $user_id, $claim_value );
+			} elseif ( 'oidc_sessions_revoked' === $enforced->get_error_code() ) {
+				// Revocation completed: leave a replaceable tombstone, never
+				// a live ':enforcing' row that blocks login for the TTL.
+				$this->transition_refresh_lock( $user_id, $claim_value, time() . ':revoked' );
 			}
 			return $enforced;
 		}
@@ -326,40 +418,34 @@ class OIDC_Token_Refresh {
 			return true;
 		}
 
-		$result = $this->refresh_locked( $user_id );
+		$phase_owner = $acquired_at;
+		$result      = $this->refresh_locked( $user_id, $acquired_at, $phase_owner );
 		if ( is_wp_error( $result ) ) {
-			// Take an exclusive non-':failed' state while handling the outcome so
-			// contenders cannot concurrently enforce overdue revocation. Only
-			// publish the ':failed' retry cooldown if grace still applies. A stale
-			// owner (0 rows) must neither touch a replacement nor revoke sessions.
-			$enforcing_value = (string) $acquired_at . ':enforcing';
-			$marked          = $wpdb->query(
-				$wpdb->prepare(
-					"UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s AND option_value = %s",
-					$enforcing_value,
-					self::REFRESH_LOCK_PREFIX . $user_id,
-					(string) $acquired_at
-				)
-			);
-			if ( 1 !== $marked ) {
+			// CAS into exclusive commit/enforce phase from our exact current owner
+			// before revoking, renewing the lease timestamp after in-flight HTTP.
+			// If a session claim replaced us (late invalid_grant or pre-HTTP/
+			// pre-store supersession), 0 rows match: never touch the replacement
+			// or revoke the new session's sessions.
+			$enforcing_value = str_ends_with( $phase_owner, ':enforcing' )
+				? $phase_owner
+				: ( time() + self::REFRESH_LEASE_OFFSET ) . ':' . bin2hex( random_bytes( 8 ) ) . ':enforcing';
+			if ( $phase_owner !== $enforcing_value && ! $this->transition_refresh_lock( $user_id, $phase_owner, $enforcing_value ) ) {
 				return $result;
 			}
 
 			$enforced = $this->enforce_session_limit( $user_id, $result );
-			if ( is_wp_error( $enforced ) && 'oidc_sessions_revoked' !== $enforced->get_error_code() ) {
-				$wpdb->query(
-					$wpdb->prepare(
-						"UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s AND option_value = %s",
-						(string) $acquired_at . ':failed',
-						self::REFRESH_LOCK_PREFIX . $user_id,
-						$enforcing_value
-					)
-				);
+			if ( is_wp_error( $enforced ) && 'oidc_sessions_revoked' === $enforced->get_error_code() ) {
+				// Distinct replaceable tombstone: a new login/logout can claim it.
+				$this->transition_refresh_lock( $user_id, $enforcing_value, time() . ':revoked' );
+			} elseif ( is_wp_error( $enforced ) ) {
+				// Retry cooldown uses normal failure timestamp and TTL.
+				$this->transition_refresh_lock( $user_id, $enforcing_value, time() . ':failed' );
 			}
 			return $enforced;
 		}
 
-		$this->release_refresh_lock( $user_id, $acquired_at );
+		// refresh_locked already CAS'd into ':enforcing' before store_tokens.
+		$this->release_refresh_lock( $user_id, $phase_owner );
 		$this->log_refresh_success( $user_id );
 		return true;
 	}
@@ -395,17 +481,32 @@ class OIDC_Token_Refresh {
 	/**
 	 * Exchange, validate and persist tokens while holding the per-user lock.
 	 *
-	 * @param int $user_id The WordPress user ID.
+	 * @param int    $user_id      The WordPress user ID.
+	 * @param string $reading_owner Exclusive ':reading' owner token.
+	 * @param string $phase_owner   In/out current exact lock value for CAS fencing.
 	 * @return true|WP_Error True on success, WP_Error on failure.
 	 */
-	private function refresh_locked( int $user_id ): bool|WP_Error {
+	private function refresh_locked( int $user_id, string $reading_owner, string &$phase_owner ): bool|WP_Error {
 
-		// Get the refresh token
+		// Snapshot the credential while exclusive (':reading', not replaceable by
+		// a session claim) so a superseded worker never sends a newer token.
 		$refresh_token = $this->token_manager->get_refresh_token( $user_id );
 		if ( is_wp_error( $refresh_token ) ) {
 			$this->log_refresh_failure( $user_id, $refresh_token->get_error_message() );
 			return $refresh_token;
 		}
+
+		// Publish the replaceable in-flight ':refresh' lease only after the
+		// snapshot; if a session claim took over meanwhile, abort before HTTP.
+		$base          = substr( $reading_owner, 0, (int) strrpos( $reading_owner, ':' ) );
+		$refresh_owner = $base . ':refresh';
+		if ( ! $this->transition_refresh_lock( $user_id, $reading_owner, $refresh_owner ) ) {
+			return new WP_Error(
+				'oidc_refresh_superseded',
+				__( 'Token refresh superseded by another session.', 'secure-oidc-login' )
+			);
+		}
+		$phase_owner = $refresh_owner;
 
 		// Call the IdP to refresh the token
 		$tokens = $this->client->refresh_token( $refresh_token );
@@ -438,6 +539,19 @@ class OIDC_Token_Refresh {
 			return $rotation_result;
 		}
 
+		// Fence late success: CAS exact owner into exclusive commit phase before
+		// storage so neither a session claim nor a newer refresh can interleave
+		// and have its tokens overwritten by our rotated response. Renew the
+		// lease timestamp so post-HTTP storage gets a fresh lease window.
+		$enforcing_value = ( time() + self::REFRESH_LEASE_OFFSET ) . ':' . bin2hex( random_bytes( 8 ) ) . ':enforcing';
+		if ( ! $this->transition_refresh_lock( $user_id, $phase_owner, $enforcing_value ) ) {
+			return new WP_Error(
+				'oidc_refresh_superseded',
+				__( 'Token refresh superseded by another session.', 'secure-oidc-login' )
+			);
+		}
+		$phase_owner = $enforcing_value;
+
 		// Store the new tokens
 		$store_result = $this->token_manager->store_tokens( $user_id, $tokens );
 		if ( is_wp_error( $store_result ) ) {
@@ -455,10 +569,14 @@ class OIDC_Token_Refresh {
 	 * new locks and a conditional update for expired locks, never an
 	 * unconditional delete followed by a second claim.
 	 *
+	 * Active values lead with lease expiry (time() + REFRESH_LEASE_OFFSET) before
+	 * the first colon; a row is stale once that prefix passes the cutoff
+	 * (time() - REFRESH_LOCK_TTL), giving an 80 s total lease from acquisition.
+	 *
 	 * @param int $user_id The WordPress user ID.
-	 * @return int|null Acquisition timestamp, or null if not acquired.
+	 * @return string|null Exclusive ':reading' owner token, or null if not acquired.
 	 */
-	private function acquire_refresh_lock( int $user_id ): ?int {
+	private function acquire_refresh_lock( int $user_id ): ?string {
 		global $wpdb;
 		if ( ! is_object( $wpdb ) || empty( $wpdb->options ) || ! method_exists( $wpdb, 'prepare' ) || ! method_exists( $wpdb, 'query' ) ) {
 			return null;
@@ -466,29 +584,88 @@ class OIDC_Token_Refresh {
 
 		$key     = self::REFRESH_LOCK_PREFIX . $user_id;
 		$now     = time();
-		$claimed = $wpdb->query(
-			$wpdb->prepare(
-				"INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %d, 'no')",
-				$key,
-				$now
-			)
-		);
+		$value   = ( $now + self::REFRESH_LEASE_OFFSET ) . ':' . bin2hex( random_bytes( 8 ) ) . ':reading';
+		$claimed = $this->insert_lock_claim( $key, $value );
+		if ( false === $claimed ) {
+			$this->log_lock_error( 'Refresh lock insert failed' );
+			return null;
+		}
 		if ( 0 === $claimed ) {
 			$claimed = $wpdb->query(
 				$wpdb->prepare(
-					"UPDATE {$wpdb->options} SET option_value = %d WHERE option_name = %s AND CAST(SUBSTRING_INDEX(option_value, ':', 1) AS UNSIGNED) <= %d",
-					$now,
+					"UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s AND CAST(SUBSTRING_INDEX(option_value, ':', 1) AS UNSIGNED) <= %d",
+					$value,
 					$key,
 					$now - self::REFRESH_LOCK_TTL
 				)
 			);
+			if ( false === $claimed ) {
+				$this->log_lock_error( 'Refresh lock stale takeover failed' );
+				return null;
+			}
 		}
 		if ( 1 !== $claimed ) {
 			return null;
 		}
 
 		$this->maybe_sweep_expired_locks();
-		return $now;
+		return $value;
+	}
+
+	/**
+	 * Insert a new lock row atomically via the option_name unique key.
+	 *
+	 * @param string $key   Option name.
+	 * @param string $value Initial lock value.
+	 * @return int|false Affected rows (1 claimed, 0 duplicate) or false on SQL error.
+	 */
+	private function insert_lock_claim( string $key, string $value ): int|false {
+		global $wpdb;
+		return $wpdb->query(
+			$wpdb->prepare(
+				"INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')",
+				$key,
+				$value
+			)
+		);
+	}
+
+	/**
+	 * Log a generic lock database failure without exposing database details.
+	 *
+	 * @param string $message Short failure description (always mentions lock).
+	 * @return void
+	 */
+	private function log_lock_error( string $message ): void {
+		error_log( '[Secure OIDC Login] ' . $message );
+	}
+
+	/**
+	 * Atomically transition the lock from an exact expected value.
+	 *
+	 * Logs only a generic message on database failure (false); a clean 0
+	 * affected rows is ordinary contention/supersession and stays silent.
+	 *
+	 * @param int    $user_id  The WordPress user ID.
+	 * @param string $expected Exact current option_value owned by caller.
+	 * @param string $value    New option_value to write.
+	 * @return bool True only when exactly one row transitioned.
+	 */
+	private function transition_refresh_lock( int $user_id, string $expected, string $value ): bool {
+		global $wpdb;
+		$updated = $wpdb->query(
+			$wpdb->prepare(
+				"UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s AND option_value = %s",
+				$value,
+				self::REFRESH_LOCK_PREFIX . $user_id,
+				$expected
+			)
+		);
+		if ( false === $updated ) {
+			error_log( '[Secure OIDC Login] Refresh lock state transition failed' );
+			return false;
+		}
+		return 1 === $updated;
 	}
 
 	/**
@@ -499,13 +676,16 @@ class OIDC_Token_Refresh {
 	 */
 	private function release_refresh_lock( int $user_id, int|string $acquired_at ): void {
 		global $wpdb;
-		$wpdb->query(
+		$deleted = $wpdb->query(
 			$wpdb->prepare(
 				"DELETE FROM {$wpdb->options} WHERE option_name = %s AND option_value = %s",
 				self::REFRESH_LOCK_PREFIX . $user_id,
 				(string) $acquired_at
 			)
 		);
+		if ( false === $deleted ) {
+			error_log( '[Secure OIDC Login] Refresh lock release failed' );
+		}
 	}
 
 	/**
