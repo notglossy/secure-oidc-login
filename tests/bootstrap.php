@@ -7,6 +7,15 @@
 
 declare(strict_types=1);
 
+// Start the plugin and any child processes without the host's OIDC configuration.
+foreach (array_keys(getenv()) as $name) {
+    if (str_starts_with((string) $name, 'SECURE_OIDC_')) {
+        putenv($name);
+        unset($_ENV[$name], $_SERVER[$name]);
+    }
+}
+unset($name);
+
 // Load Composer autoloader
 $autoloader = dirname(__DIR__) . '/vendor/autoload.php';
 if (!file_exists($autoloader)) {

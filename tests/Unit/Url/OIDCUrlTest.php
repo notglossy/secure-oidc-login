@@ -39,6 +39,10 @@ class OIDCUrlTest extends OIDCTestCase
     {
         return [
             'mixed-case HTTPS' => ['HtTpS://idp.example.com/token?p=test', null, true],
+            'international hostname' => ['https://münchen.example/token', null, true],
+            'international path' => ['https://idp.example/認証', null, true],
+            'internal service name' => ['https://oidc_provider:8443/token', null, true],
+            'IPv6 with port' => ['https://[::1]:8443/token', null, true],
             'HTTP by default' => ['http://idp.example.com/token', null, false],
             'HTTP disabled' => ['http://idp.example.com/token', 'false', false],
             'unrecognized override' => ['http://idp.example.com/token', 'invalid', false],
@@ -47,7 +51,39 @@ class OIDCUrlTest extends OIDCTestCase
             'file with opt-in' => ['file:///tmp/token', 'true', false],
             'missing host' => ['https:///token', 'true', false],
             'invalid hostname' => ['https://bad host/token', null, false],
+            'malformed HTTP with opt-in' => ['http://idp.example:80x/token', 'true', false],
+            'backslash with opt-in' => ['http://idp.example\\token', 'true', false],
             'relative URL' => ['//idp.example.com/token', 'true', false],
+        ];
+    }
+
+    /**
+     * @dataProvider endpointSchemeCases
+     */
+    public function testEndpointScheme(string $url, string $scheme): void
+    {
+        $this->assertSame($scheme, OIDC_Url::endpoint_scheme($url));
+    }
+
+    public static function endpointSchemeCases(): array
+    {
+        return [
+            'HTTPS' => ['HtTpS://例子.example/認証', 'https'],
+            'HTTP independent of opt-in' => ['HtTp://oidc_provider:8080/token', 'http'],
+            'unsupported transport' => ['FtP://example.org/token', 'ftp'],
+            'missing authority' => ['http:token', ''],
+            'missing host' => ['http:///token', ''],
+            'missing scheme' => ['//example.org/token', ''],
+            'invalid scheme' => ['1http://example.org/token', ''],
+            'embedded space' => ['http://example.org/bad path', ''],
+            'control character' => ["http://example.org/\0token", ''],
+            'Unicode whitespace' => ["http://example.org/\u{00a0}token", ''],
+            'backslash' => ['http://example.org\\@other.example/token', ''],
+            'empty label' => ['http://bad..example/token', ''],
+            'malformed IPv6' => ['http://[not-ipv6]/token', ''],
+            'ambiguous authority' => ['http://a@b@example.org/token', ''],
+            'partial port' => ['http://example.org:80x/token', ''],
+            'out-of-range port' => ['http://example.org:65536/token', ''],
         ];
     }
 

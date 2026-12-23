@@ -1426,7 +1426,7 @@ class OIDC_Client {
 				continue;
 			}
 
-			if ( ! is_string( $endpoint ) || false === filter_var( $endpoint, FILTER_VALIDATE_URL ) ) {
+			if ( ! is_string( $endpoint ) || 'http' !== OIDC_Url::endpoint_scheme( $endpoint ) ) {
 				return new WP_Error(
 					'oidc_discovery_invalid_endpoint',
 					sprintf(

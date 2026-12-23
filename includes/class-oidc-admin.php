@@ -1022,17 +1022,17 @@ class OIDC_Admin {
 		// Sanitize authorization_response_iss_parameter_supported (hidden field set by
 		// discovery to '1' or '0'; rendered empty otherwise). An empty value means
 		// discovery did not run on this form submission.
+		$issuer    = Secure_OIDC_Login::get_setting( 'issuer', $sanitized );
 		$iss_input = $input['authorization_response_iss_parameter_supported'] ?? '';
 		if ( '1' === $iss_input || '0' === $iss_input ) {
 			$sanitized['authorization_response_iss_parameter_supported'] = ( '1' === $iss_input );
-		} elseif ( ( $sanitized['issuer'] ?? '' ) !== ( $existing_settings['issuer'] ?? '' ) ) {
-			// SECURITY: The flag was discovered for a specific issuer. If the issuer
-			// changes without a fresh discovery, the old provider's value must not
-			// carry over — the new IdP may not send the RFC 9207 iss parameter, and a
-			// stale "required" flag would hard-break every login against it.
-			$sanitized['authorization_response_iss_parameter_supported'] = false;
 		} else {
-			$sanitized['authorization_response_iss_parameter_supported'] = ! empty( $existing_settings['authorization_response_iss_parameter_supported'] );
+			$sanitized['authorization_response_iss_parameter_supported'] = Secure_OIDC_Login::requires_response_iss( $existing_settings, $issuer );
+		}
+
+		if ( $sanitized['authorization_response_iss_parameter_supported'] ) {
+			// Bind discovery to the effective provider without storing an environment URL.
+			$sanitized['authorization_response_iss_issuer_hash'] = hash( 'sha256', $issuer );
 		}
 
 		return $sanitized;

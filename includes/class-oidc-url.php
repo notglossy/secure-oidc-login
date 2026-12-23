@@ -30,13 +30,44 @@ class OIDC_Url {
 	 * @return bool Whether the URL meets the transport policy.
 	 */
 	public static function is_allowed_endpoint( string $url ): bool {
-		if ( false === filter_var( $url, FILTER_VALIDATE_URL ) ) {
-			return false;
+		$scheme = self::endpoint_scheme( $url );
+
+		return 'https' === $scheme
+			|| ( 'http' === $scheme
+				&& true === OIDC_Env::get_bool( 'SECURE_OIDC_ALLOW_INSECURE_DISCOVERY' ) );
+	}
+
+	/**
+	 * Get the scheme before applying transport policy.
+	 *
+	 * @param string $url The endpoint URL.
+	 * @return string Lowercase scheme, or an empty string for malformed URLs.
+	 */
+	public static function endpoint_scheme( string $url ): string {
+		if ( 0 !== preg_match( '/[\s\x00-\x1f\x7f\\\\]/u', $url ) ) {
+			return '';
 		}
 
-		return 0 === strncasecmp( $url, 'https://', 8 )
-			|| ( 0 === strncasecmp( $url, 'http://', 7 )
-				&& true === OIDC_Env::get_bool( 'SECURE_OIDC_ALLOW_INSECURE_DISCOVERY' ) );
+		// Capture the original UTF-8 host without locale-dependent byte replacement by parse_url().
+		$authority = '~^(?<scheme>[a-zA-Z][a-zA-Z0-9+.-]*)://(?:[^/?#@]*@)?(?<host>\[[^\]]+\]|[^:/?#@\[\]]+)(?::(?<port>[0-9]+))?(?:[/?#]|$)~u';
+		if ( ! preg_match( $authority, $url, $parts ) ) {
+			return '';
+		}
+
+		if ( isset( $parts['port'] ) && (int) $parts['port'] > 65535 ) {
+			return '';
+		}
+
+		$host = $parts['host'];
+		if ( str_starts_with( $host, '[' ) ) {
+			if ( false === filter_var( substr( $host, 1, -1 ), FILTER_VALIDATE_IP, FILTER_FLAG_IPV6 ) ) {
+				return '';
+			}
+		} elseif ( ! preg_match( '/^(?!-)[\p{L}\p{M}\p{N}_-]+(?<!-)(?:\.(?!-)[\p{L}\p{M}\p{N}_-]+(?<!-))*\.?$/u', $host ) ) {
+			return '';
+		}
+
+		return strtolower( $parts['scheme'] );
 	}
 
 	/**

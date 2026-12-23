@@ -1958,6 +1958,60 @@ class OIDCAdminTest extends OIDCTestCase
     }
 
     /**
+     * @covers Secure_OIDC_Login::requires_response_iss
+     */
+    public function testIssuerOverrideScopesDiscoveryWithoutReplacingStoredUrls(): void
+    {
+        $environment = $this->isolateEndpointEnvironment(null);
+        $settings = [
+            'issuer' => 'https://stored.example.com',
+            'token_endpoint' => 'https://stored.example.com/token',
+            'authorization_response_iss_parameter_supported' => true,
+        ];
+        Functions\when('get_option')->alias(static function () use (&$settings) {
+            return $settings;
+        });
+        $_POST['_wpnonce'] = 'valid-nonce';
+
+        try {
+            putenv('SECURE_OIDC_ISSUER=https://stored.example.com');
+            putenv('SECURE_OIDC_TOKEN_ENDPOINT=https://override.example.com/token');
+            $this->assertTrue($this->admin->sanitize_settings([])['authorization_response_iss_parameter_supported']);
+
+            putenv('SECURE_OIDC_ISSUER=https://override.example.com');
+            $settings = $this->admin->sanitize_settings([]);
+            $this->assertSame('https://stored.example.com', $settings['issuer']);
+            $this->assertSame('https://stored.example.com/token', $settings['token_endpoint']);
+            $this->assertFalse($settings['authorization_response_iss_parameter_supported']);
+
+            $settings = $this->admin->sanitize_settings(['authorization_response_iss_parameter_supported' => '1']);
+            $settings = $this->admin->sanitize_settings([]);
+            $this->assertTrue($settings['authorization_response_iss_parameter_supported']);
+            $this->assertSame('https://stored.example.com', $settings['issuer']);
+
+            putenv('SECURE_OIDC_ISSUER=https://third.example.com');
+            $this->assertFalse($this->admin->sanitize_settings([])['authorization_response_iss_parameter_supported']);
+
+            putenv('SECURE_OIDC_ISSUER');
+            $restored = $this->admin->sanitize_settings(['issuer' => $settings['issuer']]);
+            $this->assertFalse($restored['authorization_response_iss_parameter_supported']);
+        } finally {
+            unset($_POST['_wpnonce']);
+            $this->restoreEndpointEnvironment($environment);
+        }
+    }
+
+    /**
+     * @covers Secure_OIDC_Login::requires_response_iss
+     */
+    public function testOrdinarySaveDoesNotRequireIssWithoutDiscovery(): void
+    {
+        $_POST['_wpnonce'] = 'valid-nonce';
+        $settings = $this->admin->sanitize_settings(['issuer' => 'https://manual.example.com']);
+        $this->assertFalse($settings['authorization_response_iss_parameter_supported']);
+    }
+
+    /**
      * Test a permitted, confirmed request signs out the other linked users,
      * resets the links and redirects.
      */

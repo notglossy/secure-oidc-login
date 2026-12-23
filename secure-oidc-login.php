@@ -243,6 +243,26 @@ class Secure_OIDC_Login {
 	}
 
 	/**
+	 * Whether this issuer advertised RFC 9207 support during discovery.
+	 *
+	 * @param array<string, mixed> $options Stored settings, before any environment overrides.
+	 * @param string               $issuer  Effective issuer for the save or callback.
+	 * @return bool Whether the authorization response must include iss.
+	 */
+	public static function requires_response_iss( array $options, string $issuer ): bool {
+		if ( empty( $options['authorization_response_iss_parameter_supported'] ) ) {
+			return false;
+		}
+
+		// Before discovery was tagged, the flag belonged to the stored issuer.
+		if ( ! isset( $options['authorization_response_iss_issuer_hash'] ) ) {
+			return $issuer === ( $options['issuer'] ?? '' );
+		}
+
+		return hash( 'sha256', $issuer ) === $options['authorization_response_iss_issuer_hash'];
+	}
+
+	/**
 	 * Initialize the plugin components and register WordPress hooks.
 	 */
 	private function __construct() {
@@ -789,7 +809,7 @@ class Secure_OIDC_Login {
 				$this->handle_error( 'issuer_mismatch', sprintf( 'Response iss %s does not match configured issuer.', $response_iss ) );
 				return;
 			}
-		} elseif ( ! empty( $options['authorization_response_iss_parameter_supported'] ) ) {
+		} elseif ( self::requires_response_iss( $options, $expected_issuer ) ) {
 			$this->handle_error( 'issuer_mismatch', 'Missing iss parameter in authorization response.' );
 			return;
 		}

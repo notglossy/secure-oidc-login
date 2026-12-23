@@ -193,6 +193,59 @@ class OIDCRestControllerTest extends OIDCTestCase
         $this->assertFalse($result);
     }
 
+    public function testDiscoveryAcceptsUnicodeAndUnderscoreHostsWhenWordPressAllowsThem(): void
+    {
+        foreach (['https://münchen.example.com', 'https://login_service.example.com'] as $issuer) {
+            $request = $this->createMock(WP_REST_Request::class);
+            $request->method('get_param')->willReturn($issuer);
+            $this->assertTrue($this->controller->validate_discovery_url_format($issuer, $request, 'discovery_url'));
+
+            $document = $this->getSampleOIDCConfig();
+            $document['issuer'] = $issuer;
+            Functions\when('wp_safe_remote_get')->justReturn([
+                'body' => json_encode($document),
+                'response' => ['code' => 200],
+            ]);
+
+            $result = $this->controller->discover($request);
+            $this->assertInstanceOf(WP_REST_Response::class, $result);
+            $this->assertSame($document, $result->get_data());
+        }
+    }
+
+    public function testDiscoveryDistinguishesMalformedHostsFromInsecureTransport(): void
+    {
+        foreach ([
+            'https://bad host.example.com' => 'invalid_url',
+            'http://bad host.example.com' => 'invalid_url',
+            'http://login_service.example.com' => 'https_required',
+        ] as $url => $expectedError) {
+            $request = $this->createMock(WP_REST_Request::class);
+            $request->method('get_param')->willReturn($url);
+            $this->assertSame(
+                $expectedError === 'https_required',
+                $this->controller->validate_discovery_url_format($url, $request, 'discovery_url')
+            );
+
+            $result = $this->controller->discover($request);
+            $this->assertInstanceOf(WP_Error::class, $result);
+            $this->assertSame($expectedError, $result->get_error_code());
+            $this->assertSame($expectedError === 'https_required', str_contains($result->get_error_message(), 'SECURE_OIDC_ALLOW_INSECURE_DISCOVERY'));
+        }
+    }
+
+    public function testDiscoveryRejectsUnicodeHostBlockedByWordPress(): void
+    {
+        Functions\when('wp_http_validate_url')->justReturn(false);
+        $request = $this->createMock(WP_REST_Request::class);
+        $request->method('get_param')->willReturn('https://münchen.example.com');
+
+        $result = $this->controller->discover($request);
+
+        $this->assertInstanceOf(WP_Error::class, $result);
+        $this->assertSame('url_validation_failed', $result->get_error_code());
+    }
+
     /**
      * Test discover returns success response with valid discovery document.
      */
