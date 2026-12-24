@@ -180,7 +180,10 @@ class OIDCCallbackTest extends OIDCTestCase
         $this->startFlow(2);
         $this->assertRedirectError('rate_limited');
         $this->assertNoStoreBeforeRedirect();
-        $this->assertStringContainsString('Sign-in error [rate_limited] reason=unknown', $this->readErrorLog());
+        $this->assertSame(
+            '[Secure OIDC Login] Sign-in error [rate_limited] reason=callback_rate_limited',
+            $this->stripPhpLogTimestamp($this->readErrorLog())
+        );
         $this->assertSame($otherFlow, $this->transients);
     }
 
@@ -517,6 +520,63 @@ class OIDCCallbackTest extends OIDCTestCase
             $client->expects($this->once())->method('validate_auth_time')->willReturn($failure);
         }
         $reflection->getProperty('client')->setValue($this->plugin, $client);
+    }
+
+    public static function sessionLockFailureProvider(): array
+    {
+        return [
+            'busy per-user lock' => [array_fill(0, 12, 0), 'session_lock_busy', null],
+            'failed lock insert' => [[false], 'unknown', 'Session lock insert failed'],
+            'failed lock takeover' => [[0, false], 'unknown', 'Session lock takeover failed'],
+            'missing database' => [[], 'unknown', null],
+        ];
+    }
+
+    #[DataProvider('sessionLockFailureProvider')]
+    public function testSessionLockFailureKeepsGenericRedirectAndLogsOnlyFixedDiagnostics(
+        array $queryResults,
+        string $reason,
+        ?string $databaseDiagnostic
+    ): void {
+        $this->startFlow(1);
+        $this->stubSuccessfulProtocolMocksUntilUser();
+        $userHandler = $this->createMock(OIDC_User_Handler::class);
+        $userHandler->method('get_or_create_user')->willReturn(new \WP_User(42, 'private-user'));
+        $manager = $this->createMock(OIDC_Token_Manager::class);
+        $manager->expects($this->never())->method('store_tokens');
+        $reflection = new ReflectionClass($this->plugin);
+        $reflection->getProperty('user_handler')->setValue($this->plugin, $userHandler);
+        $reflection->getProperty('token_manager')->setValue($this->plugin, $manager);
+        $reflection->getProperty('token_refresh')->setValue(
+            $this->plugin,
+            new OIDC_Token_Refresh($reflection->getProperty('client')->getValue($this->plugin), $manager)
+        );
+        Functions\expect('wp_set_auth_cookie')->never();
+
+        $database = null;
+        if ([] !== $queryResults) {
+            $database = $this->createMock(\wpdb::class);
+            $database->last_error = 'private database detail';
+            $database->method('prepare')->willReturn('prepared lock query');
+            $database->method('query')->willReturn(...$queryResults);
+        }
+        $GLOBALS['wpdb'] = $database;
+
+        $this->assertRedirectError('rate_limited');
+        $this->assertNoStoreBeforeRedirect();
+        $this->assertSame(
+            'Too many login attempts. Please try again later.',
+            Secure_OIDC_Login::get_error_message('rate_limited')
+        );
+        $expectedLog = [];
+        if (null !== $databaseDiagnostic) {
+            $expectedLog[] = '[Secure OIDC Login] ' . $databaseDiagnostic;
+        }
+        $expectedLog[] = "[Secure OIDC Login] Sign-in error [rate_limited] reason=$reason";
+        $this->assertSame(
+            $expectedLog,
+            array_map($this->stripPhpLogTimestamp(...), explode("\n", trim($this->readErrorLog())))
+        );
     }
 
     public function testNormalCallbackSuccessRedirectsToAdminWithoutErrorLog(): void

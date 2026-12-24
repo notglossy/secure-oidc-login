@@ -824,7 +824,7 @@ class Secure_OIDC_Login {
 			delete_transient( 'oidc_nonce_' . $state );
 			delete_transient( 'oidc_code_verifier_' . $state );
 
-			$this->handle_error( 'rate_limited' );
+			$this->handle_error( 'rate_limited', 'callback_rate_limited' );
 			return;
 		}
 
@@ -986,7 +986,11 @@ class Secure_OIDC_Login {
 		// cookie creation. It is released before handle_error() or wp_login.
 		$login_error = $this->establish_login_session( $user, $tokens_to_store, $id_token_claims, $remember );
 		if ( '' !== $login_error ) {
-			$this->handle_error( $login_error );
+			if ( 'session_lock_busy' === $login_error ) {
+				$this->handle_error( 'rate_limited', 'session_lock_busy' );
+			} else {
+				$this->handle_error( $login_error );
+			}
 			return;
 		}
 
@@ -1033,12 +1037,15 @@ class Secure_OIDC_Login {
 	 * @param array<string, mixed> $tokens_to_store Tokens prepared for storage.
 	 * @param array<string, mixed> $id_token_claims Validated ID token claims.
 	 * @param bool                 $remember        Whether to set a persistent cookie.
-	 * @return string Empty string on success, or an existing login error code.
+	 * @return string Empty string on success, or an internal sign-in failure code.
 	 */
 	private function establish_login_session( WP_User $user, array $tokens_to_store, array $id_token_claims, bool $remember ): string {
 		$user_id = (int) $user->ID;
 		$owner   = $this->token_refresh->acquire_session_lock( $user_id );
 		if ( null === $owner ) {
+			return 'session_lock_busy';
+		}
+		if ( false === $owner ) {
 			return 'rate_limited';
 		}
 
@@ -1117,12 +1124,12 @@ class Secure_OIDC_Login {
 
 			// Only clear under the claim when no session was established meanwhile.
 			// Revocation already cleared shared credentials; skip redundant work.
-			if ( null !== $owner && ! isset( $this->revocation_logouts[ $user_id ] )
+			if ( is_string( $owner ) && ! isset( $this->revocation_logouts[ $user_id ] )
 				&& empty( WP_Session_Tokens::get_instance( $user_id )->get_all() ) ) {
 				$this->token_manager->clear_tokens( $user_id );
 			}
 		} finally {
-			if ( null !== $owner ) {
+			if ( is_string( $owner ) ) {
 				$this->token_refresh->release_session_lock( $user_id, $owner );
 			}
 		}

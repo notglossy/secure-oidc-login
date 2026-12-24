@@ -380,10 +380,7 @@ class OIDCSessionLogoutTest extends OIDCTestCase
         Functions\expect('wp_set_auth_cookie')->never();
         Functions\expect('wp_set_current_user')->never();
 
-        $result = $this->invokeEstablishLoginSession(['access_token' => 'should-not-store']);
-
-        $this->assertSame('rate_limited', $result);
-        $this->assertNotSame('', \Secure_OIDC_Login::get_error_message($result));
+        $this->invokeEstablishLoginSession(['access_token' => 'should-not-store']);
         $this->assertSame($before, $this->meta[42]);
     }
 
