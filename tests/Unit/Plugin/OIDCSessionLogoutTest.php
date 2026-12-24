@@ -14,6 +14,9 @@ use Mockery;
 use OIDC_Client;
 use OIDC_Token_Manager;
 use OIDC_Token_Refresh;
+use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\PreserveGlobalState;
+use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use ReflectionClass;
 use RuntimeException;
 use Secure_OIDC_Login;
@@ -24,6 +27,15 @@ use WP_Session_Tokens;
 /**
  * @covers Secure_OIDC_Login::handle_logout
  * @covers Secure_OIDC_Login::maybe_refresh_tokens
+ * @covers OIDC_Token_Manager::get_last_session_snapshot
+ * @covers OIDC_Token_Manager::last_session_snapshot_query
+ * @covers OIDC_Token_Manager::clear_last_session_tokens
+ * @covers OIDC_Token_Refresh::acquire_session_lock
+ * @covers OIDC_Token_Refresh::acquire_logout_session_lock
+ * @covers OIDC_Token_Refresh::defer_logout_cleanup
+ * @covers OIDC_Token_Refresh::register_deferred_session_work
+ * @covers OIDC_Token_Refresh::run_deferred_session_work
+ * @covers OIDC_Token_Refresh::retry_logout_cleanup
  */
 class OIDCSessionLogoutTest extends OIDCTestCase
 {
@@ -36,10 +48,16 @@ class OIDCSessionLogoutTest extends OIDCTestCase
     private int $revocationCallbackRuns = 0;
     private array $environment = [];
     private mixed $previousDatabase;
+    /** @var resource */
+    private $errorLog;
+    private string $previousErrorLog;
 
     protected function setUp(): void
     {
         parent::setUp();
+        $this->errorLog = tmpfile();
+        $this->previousErrorLog = (string) ini_get('error_log');
+        ini_set('error_log', stream_get_meta_data($this->errorLog)['uri']);
         WP_Session_Tokens::reset();
         $this->previousDatabase = $GLOBALS['wpdb'] ?? null;
         $GLOBALS['wpdb'] = new \wpdb();
@@ -87,6 +105,8 @@ class OIDCSessionLogoutTest extends OIDCTestCase
             $GLOBALS['wpdb'] = $this->previousDatabase;
         }
         WP_Session_Tokens::reset();
+        ini_set('error_log', $this->previousErrorLog);
+        fclose($this->errorLog);
         parent::tearDown();
     }
 
@@ -460,7 +480,7 @@ class OIDCSessionLogoutTest extends OIDCTestCase
         WP_Session_Tokens::$sessions[42] = [['expiration' => time() + 3600]];
         $before = $this->meta[42];
         $refresh = Mockery::mock(OIDC_Token_Refresh::class);
-        $refresh->shouldReceive('acquire_session_lock')->never();
+        $refresh->shouldReceive('acquire_logout_session_lock')->never();
         $refresh->shouldReceive('release_session_lock')->never();
         $this->setTokenRefresh($refresh);
 
@@ -481,7 +501,7 @@ class OIDCSessionLogoutTest extends OIDCTestCase
         });
 
         $refresh = Mockery::mock(OIDC_Token_Refresh::class);
-        $refresh->shouldReceive('acquire_session_lock')->once()->with(42)->andReturnUsing(function () use (&$held) {
+        $refresh->shouldReceive('acquire_logout_session_lock')->once()->with(42, true)->andReturnUsing(function () use (&$held) {
             $held = true;
             return 'owner-logout';
         });
@@ -503,7 +523,7 @@ class OIDCSessionLogoutTest extends OIDCTestCase
     {
         $before = $this->meta[42];
         $refresh = Mockery::mock(OIDC_Token_Refresh::class);
-        $refresh->shouldReceive('acquire_session_lock')->once()->with(42)
+        $refresh->shouldReceive('acquire_logout_session_lock')->once()->with(42, true)
             ->andReturnUsing(function () {
                 // A concurrent browser signs in while this logout waits on the lock.
                 WP_Session_Tokens::$sessions[42] = [['expiration' => time() + 3600]];
@@ -517,6 +537,137 @@ class OIDCSessionLogoutTest extends OIDCTestCase
         $this->assertSame($before, $this->meta[42]);
     }
 
+    public static function logoutCleanupRetryCases(): array
+    {
+        return [
+            'recovery after response' => ['recovered', 2, true],
+            'database stays down' => ['unavailable', 2, false],
+            'retry cannot claim a busy lock' => ['busy', 2, false],
+            'new sign-in ended before retry' => ['new credentials', 2, false],
+            'active session before retry' => ['other session', 2, false],
+            'session row missed by the cache' => ['stored session', 2, false],
+            'initial snapshot unavailable' => ['no initial snapshot', 1, false],
+            'database cannot verify user metadata' => ['unsupported metadata', 1, false],
+            'delete query fails after recovery' => ['delete failure', 2, false],
+            'response cannot finish' => ['handoff failed', 1, false],
+        ];
+    }
+
+    #[DataProvider('logoutCleanupRetryCases')]
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function testFailedLastLogoutCleanupRetriesOnlyAfterHandoffAndPreservesOtherCredentials(
+        string $scenario,
+        int $expectedClaims,
+        bool $clearsTokens
+    ): void {
+        $finished = false;
+        $shutdown = [];
+        $claims = 0;
+        fseek($this->errorLog, 0, SEEK_END);
+        $finishFunction = 'recovered' === $scenario ? 'litespeed_finish_request' : 'fastcgi_finish_request';
+        Functions\when($finishFunction)->alias(function () use ($scenario, &$finished) {
+            $this->assertNotEmpty($this->meta[42], 'The response must finish before credential deletion.');
+            $finished = 'handoff failed' !== $scenario;
+            return $finished;
+        });
+        Functions\when('add_action')->alias(static function ($hook, $callback) use (&$shutdown) {
+            if ('shutdown' === $hook) {
+                $shutdown[] = $callback;
+            }
+            return true;
+        });
+
+        $snapshot = fn() => hash('sha256', json_encode($this->meta[42], JSON_THROW_ON_ERROR));
+        $GLOBALS['wpdb'] = new class(
+            function (string $query, array $arguments) use ($scenario, $snapshot, &$claims, &$finished): int|false {
+                if (str_starts_with($query, 'INSERT')) {
+                    if (1 === ++$claims) {
+                        return false;
+                    }
+                    $this->assertTrue($finished);
+                    return match ($scenario) {
+                        'busy' => 0,
+                        'unavailable' => false,
+                        default => 1,
+                    };
+                }
+                if (str_starts_with($query, 'UPDATE')) {
+                    return 0;
+                }
+                if (str_starts_with($query, 'DELETE credentials')) {
+                    if ('delete failure' === $scenario) {
+                        return false;
+                    }
+                    if ('stored session' === $scenario || $arguments[0][0] !== $snapshot()) {
+                        return 0;
+                    }
+                    $deleted = count($this->meta[42]);
+                    $this->meta[42] = [];
+                    return $deleted;
+                }
+                return 1;
+            },
+            function () use ($scenario, $snapshot): ?string {
+                return 'no initial snapshot' === $scenario ? null : $snapshot();
+            }
+        ) extends \wpdb {
+            private bool $suppressed = false;
+
+            public function suppress_errors(bool $suppress = true): bool
+            {
+                $previous = $this->suppressed;
+                $this->suppressed = $suppress;
+                return $previous;
+            }
+
+            public function __construct(private \Closure $execute, private \Closure $read)
+            {
+            }
+
+            public function query($query)
+            {
+                return ($this->execute)($query, $this->last_args);
+            }
+
+            public function get_var($query): ?string
+            {
+                return ($this->read)();
+            }
+        };
+        if ('unsupported metadata' === $scenario) {
+            $GLOBALS['wpdb']->usermeta = '';
+        }
+
+        $before = $this->meta[42];
+        $this->plugin->handle_logout(42);
+        $this->assertSame($before, $this->meta[42]);
+        $this->assertSame(1, $claims);
+
+        if ('new credentials' === $scenario) {
+            $this->assertTrue($this->manager->store_tokens(42, $this->getSampleTokenResponse()));
+            $before = $this->meta[42];
+        } elseif ('other session' === $scenario) {
+            WP_Session_Tokens::$sessions[42] = [['expiration' => time() + 3600]];
+        }
+        foreach ($shutdown as $callback) {
+            $callback();
+            $callback();
+        }
+
+        $this->assertSame($expectedClaims, $claims);
+        $this->assertSame($clearsTokens ? [] : $before, $this->meta[42]);
+        $log = stream_get_contents($this->errorLog);
+        $this->assertSame(
+            'unavailable' === $scenario ? 2 : 1,
+            substr_count($log, '[Secure OIDC Login] Session lock insert failed')
+        );
+        $this->assertSame(
+            'delete failure' === $scenario ? 1 : 0,
+            substr_count($log, '[Secure OIDC Login] Logout cleanup retry failed')
+        );
+    }
+
     public function testLogoutContentionAvoidsUnguardedClearAndStillRedirectsWithSloHint(): void
     {
         $before = $this->meta[42];
@@ -528,7 +679,7 @@ class OIDCSessionLogoutTest extends OIDCTestCase
         Functions\when('home_url')->justReturn('https://site.example.com/');
 
         $refresh = Mockery::mock(OIDC_Token_Refresh::class);
-        $refresh->shouldReceive('acquire_session_lock')->once()->with(42)->andReturn(null);
+        $refresh->shouldReceive('acquire_logout_session_lock')->once()->with(42, true)->andReturn(null);
         $refresh->shouldReceive('release_session_lock')->never();
         $this->setTokenRefresh($refresh);
 
@@ -567,7 +718,7 @@ class OIDCSessionLogoutTest extends OIDCTestCase
 
         $held = false;
         $refresh = Mockery::mock(OIDC_Token_Refresh::class);
-        $refresh->shouldReceive('acquire_session_lock')->once()->andReturnUsing(function () use (&$held) {
+        $refresh->shouldReceive('acquire_logout_session_lock')->once()->with(42, false)->andReturnUsing(function () use (&$held) {
             $held = true;
             return 'owner-revoked';
         });

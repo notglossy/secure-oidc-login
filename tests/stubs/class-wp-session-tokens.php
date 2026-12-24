@@ -36,7 +36,7 @@ if (!class_exists('WP_Session_Tokens')) {
         /**
          * @param int $user_id The WordPress user ID.
          */
-        private function __construct(int $user_id)
+        protected function __construct(int $user_id)
         {
             $this->user_id = $user_id;
         }
@@ -49,7 +49,7 @@ if (!class_exists('WP_Session_Tokens')) {
          */
         public static function get_instance(int $user_id): self
         {
-            return new self($user_id);
+            return new WP_User_Meta_Session_Tokens($user_id);
         }
 
         /**
@@ -79,5 +79,9 @@ if (!class_exists('WP_Session_Tokens')) {
             self::$destroyed_user_ids = [];
             self::$sessions = [];
         }
+    }
+
+    class WP_User_Meta_Session_Tokens extends WP_Session_Tokens
+    {
     }
 }

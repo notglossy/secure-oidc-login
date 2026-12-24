@@ -2151,7 +2151,7 @@ class OIDCTokenRefreshTest extends OIDCTestCase
             Actions\expectAdded('shutdown')->once();
             $this->assertTrue($this->refresh->maybe_refresh_async(123));
             $this->assertSame($sessions, WP_Session_Tokens::$sessions);
-            $this->refresh->run_deferred_refresh();
+            $this->refresh->run_deferred_session_work();
         } else {
             $result = $this->refresh->maybe_refresh_async(123);
             $this->assertInstanceOf(WP_Error::class, $result);
@@ -2248,7 +2248,7 @@ class OIDCTokenRefreshTest extends OIDCTestCase
             $this->assertCount(2, WP_Session_Tokens::get_instance(123)->get_all());
             $this->assertSame([], WP_Session_Tokens::$destroyed_user_ids);
 
-            $this->refresh->run_deferred_refresh();
+            $this->refresh->run_deferred_session_work();
             $this->assertSame([$user_id], WP_Session_Tokens::$destroyed_user_ids);
         } else {
             $result = $this->refresh->maybe_refresh_async($user_id);
@@ -2454,7 +2454,7 @@ class OIDCTokenRefreshTest extends OIDCTestCase
     }
 
     /**
-     * Test run_deferred_refresh re-checks token state at shutdown and
+     * Test deferred session work re-checks token state at shutdown and
      * no-ops when a concurrent request already refreshed, then clears the
      * slot so a second invocation does nothing.
      */
@@ -2488,15 +2488,15 @@ class OIDCTokenRefreshTest extends OIDCTestCase
 
         $this->assertTrue($this->refresh->maybe_refresh_async(123));
 
-        $this->refresh->run_deferred_refresh();
+        $this->refresh->run_deferred_session_work();
 
         // The slot is cleared: a second run must not re-check anything (the
         // mock expectations above are exact counts).
-        $this->refresh->run_deferred_refresh();
+        $this->refresh->run_deferred_session_work();
     }
 
     /**
-     * Test run_deferred_refresh performs the actual refresh at shutdown
+     * Test deferred session work performs the actual refresh at shutdown
      * when the token is still inside the buffer.
      */
     public function testRunDeferredRefreshRefreshesAtShutdown(): void
@@ -2557,7 +2557,7 @@ class OIDCTokenRefreshTest extends OIDCTestCase
 
         $this->assertTrue($this->refresh->maybe_refresh_async($user_id));
 
-        $this->refresh->run_deferred_refresh();
+        $this->refresh->run_deferred_session_work();
     }
 
     /**
@@ -2620,7 +2620,7 @@ class OIDCTokenRefreshTest extends OIDCTestCase
         $this->assertSame(! $deferred, $cache_cleared);
 
         if ($deferred) {
-            $this->refresh->run_deferred_refresh();
+            $this->refresh->run_deferred_session_work();
         }
 
         $this->assertTrue($cache_cleared);

@@ -84,6 +84,21 @@ jobs:
   tests:
     name: PHPUnit Tests
     runs-on: ubuntu-latest
+    services:
+      logout-db:
+        image: mariadb:11
+        env:
+          MARIADB_RANDOM_ROOT_PASSWORD: "yes"
+          MARIADB_DATABASE: oidc_test
+          MARIADB_USER: oidc_test
+          MARIADB_PASSWORD: oidc_test
+        ports:
+          - 3306/tcp
+        options: >-
+          --health-cmd "healthcheck.sh --connect --innodb_initialized"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 15
 
     steps:
       - name: Checkout code
@@ -95,7 +110,7 @@ jobs:
         uses: shivammathur/setup-php@v2
         with:
           php-version: '8.2'
-          extensions: sodium, json, mbstring
+          extensions: sodium, json, mbstring, pdo_mysql
           coverage: pcov
           tools: composer
 
@@ -118,6 +133,11 @@ jobs:
 
       - name: Run PHPUnit with coverage
         run: composer run-script test -- --coverage-clover build/coverage/clover.xml
+
+      - name: Test guarded logout deletion on MariaDB
+        env:
+          OIDC_TEST_DB_PORT: ${{ job.services.logout-db.ports['3306'] }}
+        run: vendor/bin/phpunit --no-coverage tests/Integration/OIDCLogoutCleanupDatabaseTest.php
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v6

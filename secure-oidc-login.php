@@ -1112,7 +1112,7 @@ class Secure_OIDC_Login {
 		// Acquire the claim only when this looks like the last browser session.
 		$owner = null;
 		if ( empty( WP_Session_Tokens::get_instance( $user_id )->get_all() ) ) {
-			$owner = $this->token_refresh->acquire_session_lock( $user_id );
+			$owner = $this->token_refresh->acquire_logout_session_lock( $user_id, ! isset( $this->revocation_logouts[ $user_id ] ) );
 		}
 
 		$id_token = '';
