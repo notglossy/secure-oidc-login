@@ -174,30 +174,67 @@ class OIDC_Client {
 	/**
 	 * Centralized error handling to prevent information disclosure.
 	 *
-	 * Logs detailed error information for debugging while returning generic
-	 * messages to users to prevent leaking sensitive system information.
+	 * Logs only the operation context, an internal fixed reason code and the HTTP
+	 * status, while returning a generic message to users. Provider error text,
+	 * response bodies, content types, exception messages and transport details
+	 * must never be passed here or written to the log.
 	 *
-	 * SECURITY: Always returns generic user-facing messages regardless of WP_DEBUG.
-	 * Detailed error context is logged to error_log for administrator debugging.
-	 * This prevents information disclosure through WP_Error objects that may be
-	 * displayed to end users in REST API responses or login screens.
-	 *
-	 * @param string $context       Error context (e.g., 'token_exchange', 'userinfo').
-	 * @param string $detailed_error Detailed error message for logging.
-	 * @param string $generic_message Generic user-facing error message.
+	 * @param string   $context         Error context (e.g., 'token_exchange', 'userinfo').
+	 * @param string   $reason_code     Fixed internal reason code from the allowlist.
+	 * @param string   $generic_message Generic user-facing error message.
+	 * @param int|null $status_code     HTTP status code, if a response was received.
 	 * @return WP_Error WordPress error object with sanitized message.
 	 */
-	private function handle_error( $context, $detailed_error, $generic_message ): WP_Error {
-		// Log detailed error for debugging (sanitize for log safety)
-		$log_message = sprintf(
-			'OIDC Error [%s]: %s',
-			$context,
-			$detailed_error
+	private function handle_error( $context, $reason_code, $generic_message, ?int $status_code = null ): WP_Error {
+		$allowed_contexts = array( 'token_exchange', 'token_refresh', 'userinfo', 'id_token_validation', 'jwt_decode' );
+		$allowed_reasons  = array(
+			'transport_error',
+			'unexpected_content_type',
+			'http_status_error',
+			'provider_error',
+			'invalid_response',
+			'missing_configuration',
+			'decode_error',
 		);
+		$context          = in_array( $context, $allowed_contexts, true ) ? $context : 'other';
+		$reason_code      = in_array( $reason_code, $allowed_reasons, true ) ? $reason_code : 'unknown';
+
+		$log_message = sprintf( 'OIDC Error [%s]: %s', $context, $reason_code );
+		if ( null !== $status_code ) {
+			$log_message .= sprintf( ' (HTTP status: %d)', $status_code );
+		}
 		error_log( $log_message );
 
 		// Always return generic error to users to prevent information disclosure
 		return new WP_Error( 'oidc_error', $generic_message );
+	}
+
+	/**
+	 * Extract an allowlisted OAuth error code from a decoded response.
+	 *
+	 * @param mixed $tokens Decoded JSON response.
+	 * @return string Allowlisted OAuth error code or 'unknown_error'.
+	 */
+	private function get_safe_oauth_error_code( $tokens ): string {
+		$allowed = array(
+			'invalid_request',
+			'unauthorized_client',
+			'access_denied',
+			'unsupported_response_type',
+			'invalid_scope',
+			'server_error',
+			'temporarily_unavailable',
+			'invalid_client',
+			'invalid_grant',
+			'unsupported_grant_type',
+			'invalid_token',
+			'insufficient_scope',
+		);
+		if ( is_array( $tokens ) && isset( $tokens['error'] ) && is_string( $tokens['error'] ) && in_array( $tokens['error'], $allowed, true ) ) {
+			return $tokens['error'];
+		}
+
+		return 'unknown_error';
 	}
 
 	/**
@@ -291,7 +328,7 @@ class OIDC_Client {
 		if ( is_wp_error( $response ) ) {
 			return $this->handle_error(
 				'token_exchange',
-				'Failed to connect to token endpoint: ' . $response->get_error_message(),
+				'transport_error',
 				__( 'Authentication failed. Please try again.', 'secure-oidc-login' )
 			);
 		}
@@ -313,12 +350,9 @@ class OIDC_Client {
 		if ( stripos( $content_type, 'application/json' ) === false ) {
 			return $this->handle_error(
 				'token_exchange',
-				sprintf(
-					'Token endpoint returned unexpected Content-Type "%s". Body: %s',
-					sanitize_text_field( $content_type ),
-					substr( wp_strip_all_tags( $body ), 0, 200 )
-				),
-				__( 'Authentication failed. Unexpected response from identity provider.', 'secure-oidc-login' )
+				'unexpected_content_type',
+				__( 'Authentication failed. Unexpected response from identity provider.', 'secure-oidc-login' ),
+				$status_code
 			);
 		}
 
@@ -326,18 +360,10 @@ class OIDC_Client {
 
 		// Check if we recieved OK from server
 		if ( 200 !== $status_code ) {
-			// Log detailed IdP error but show generic message to users
-			$detailed_error = sprintf(
-				'Token exchange failed with status %d. IdP error: %s - %s',
-				$status_code,
-				isset( $tokens['error'] ) ? $tokens['error'] : 'unknown',
-				isset( $tokens['error_description'] ) ? $tokens['error_description'] : 'no description'
-			);
-			return $this->handle_error(
-				'token_exchange',
-				$detailed_error,
-				__( 'Authentication failed. Please try again.', 'secure-oidc-login' )
-			);
+			// Log only status and an allowlisted OAuth error code, never provider descriptions.
+			$oauth_code = $this->get_safe_oauth_error_code( $tokens );
+			error_log( sprintf( 'OIDC Error [token_exchange]: %s (HTTP status: %d)', $oauth_code, $status_code ) );
+			return new WP_Error( 'oidc_error', __( 'Authentication failed. Please try again.', 'secure-oidc-login' ) );
 		}
 
 		// Reject scalar JSON bodies before reading array offsets.
@@ -351,15 +377,8 @@ class OIDC_Client {
 		}
 
 		// Validate token_type value (RFC 6749 section 5.1: value is case insensitive).
-		if ( strcasecmp( $tokens['token_type'], 'Bearer' ) !== 0 ) {
-			return new WP_Error(
-				'oidc_error',
-				sprintf(
-					/* translators: %s: token type returned by IdP */
-					__( 'Unsupported token type: %s. Only Bearer tokens are supported.', 'secure-oidc-login' ),
-					$tokens['token_type']
-				)
-			);
+		if ( ! is_string( $tokens['token_type'] ) || strcasecmp( $tokens['token_type'], 'Bearer' ) !== 0 ) {
+			return new WP_Error( 'oidc_error', __( 'Unsupported token type. Only Bearer tokens are supported.', 'secure-oidc-login' ) );
 		}
 
 		return $tokens;
@@ -406,7 +425,7 @@ class OIDC_Client {
 		if ( empty( $issuer ) ) {
 			return $this->handle_error(
 				'id_token_validation',
-				'Issuer setting is not configured. ID token issuer validation cannot be performed.',
+				'missing_configuration',
 				__( 'Authentication configuration error. Please contact the site administrator.', 'secure-oidc-login' )
 			);
 		}
@@ -929,7 +948,7 @@ class OIDC_Client {
 			} catch ( \Exception $e ) {
 				return $this->handle_error(
 					'jwt_decode',
-					'Failed to decode ID token: ' . $e->getMessage(),
+					'decode_error',
 					__( 'Invalid authentication token. Please try again.', 'secure-oidc-login' )
 				);
 			}
@@ -1084,7 +1103,7 @@ class OIDC_Client {
 		);
 
 		if ( is_wp_error( $response ) ) {
-			error_log( sprintf( 'OIDC Error [jwks_fetch]: Failed to fetch JWKS: %s', $response->get_error_message() ) );
+			error_log( 'OIDC Error [jwks_fetch]: transport_error' );
 			return $this->jwks_fetch_error();
 		}
 
@@ -1249,7 +1268,7 @@ class OIDC_Client {
 		if ( is_wp_error( $response ) ) {
 			return $this->handle_error(
 				'userinfo',
-				'Failed to connect to userinfo endpoint: ' . $response->get_error_message(),
+				'transport_error',
 				__( 'Failed to retrieve user information. Please try again.', 'secure-oidc-login' )
 			);
 		}
@@ -1267,12 +1286,9 @@ class OIDC_Client {
 		if ( stripos( $content_type, 'application/json' ) === false ) {
 			return $this->handle_error(
 				'userinfo',
-				sprintf(
-					'Userinfo endpoint returned unexpected Content-Type "%s". Body: %s',
-					sanitize_text_field( $content_type ),
-					substr( wp_strip_all_tags( $body ), 0, 200 )
-				),
-				__( 'Failed to retrieve user information. Unexpected response from identity provider.', 'secure-oidc-login' )
+				'unexpected_content_type',
+				__( 'Failed to retrieve user information. Unexpected response from identity provider.', 'secure-oidc-login' ),
+				$status_code
 			);
 		}
 
@@ -1280,17 +1296,23 @@ class OIDC_Client {
 		if ( 200 !== $status_code ) {
 			return $this->handle_error(
 				'userinfo',
-				'Userinfo request failed with status ' . $status_code,
-				__( 'Failed to retrieve user information. Please try again.', 'secure-oidc-login' )
+				'http_status_error',
+				__( 'Failed to retrieve user information. Please try again.', 'secure-oidc-login' ),
+				$status_code
 			);
 		}
 
 		// Decode the UserInfo response JSON into an associative array.
 		$userinfo = json_decode( $body, true );
 
-		// If we dont have valid data, return an error.
-		if ( ! $userinfo ) {
-			return new WP_Error( 'oidc_error', __( 'Invalid userinfo response.', 'secure-oidc-login' ) );
+		// Require a non-empty JSON object (associative array), never scalars, null or lists.
+		if ( ! is_array( $userinfo ) || array_is_list( $userinfo ) ) {
+			return $this->handle_error(
+				'userinfo',
+				'invalid_response',
+				__( 'Invalid userinfo response.', 'secure-oidc-login' ),
+				$status_code
+			);
 		}
 
 		// Return the verified UserInfo claims.
@@ -1338,7 +1360,7 @@ class OIDC_Client {
 		if ( is_wp_error( $response ) ) {
 			return $this->handle_error(
 				'token_refresh',
-				'Failed to connect to token endpoint.',
+				'transport_error',
 				__( 'Session refresh failed. Please log in again.', 'secure-oidc-login' )
 			);
 		}
@@ -1349,8 +1371,9 @@ class OIDC_Client {
 		if ( 200 !== $status_code && 400 !== $status_code ) {
 			return $this->handle_error(
 				'token_refresh',
-				'Token refresh failed with status ' . $status_code,
-				__( 'Session refresh failed. Please log in again.', 'secure-oidc-login' )
+				'http_status_error',
+				__( 'Session refresh failed. Please log in again.', 'secure-oidc-login' ),
+				$status_code
 			);
 		}
 
@@ -1362,22 +1385,21 @@ class OIDC_Client {
 		if ( 0 !== strcasecmp( $media_type, 'application/json' ) ) {
 			return $this->handle_error(
 				'token_refresh',
-				'Token refresh returned unexpected Content-Type.',
-				__( 'Session refresh failed. Unexpected response from identity provider.', 'secure-oidc-login' )
+				'unexpected_content_type',
+				__( 'Session refresh failed. Unexpected response from identity provider.', 'secure-oidc-login' ),
+				$status_code
 			);
 		}
 
 		$tokens = json_decode( wp_remote_retrieve_body( $response ), true );
 		if ( 400 === $status_code ) {
-			if ( 'invalid_grant' === ( $tokens['error'] ?? null ) ) {
+			if ( 'invalid_grant' === ( is_array( $tokens ) ? ( $tokens['error'] ?? null ) : null ) ) {
 				return new WP_Error( 'invalid_grant', __( 'Session refresh failed. Please log in again.', 'secure-oidc-login' ) );
 			}
 
-			return $this->handle_error(
-				'token_refresh',
-				'Token refresh failed with status 400.',
-				__( 'Session refresh failed. Please log in again.', 'secure-oidc-login' )
-			);
+			$oauth_code = $this->get_safe_oauth_error_code( $tokens );
+			error_log( sprintf( 'OIDC Error [token_refresh]: %s (HTTP status: %d)', $oauth_code, $status_code ) );
+			return new WP_Error( 'oidc_error', __( 'Session refresh failed. Please log in again.', 'secure-oidc-login' ) );
 		}
 
 		// Validate the refresh response shape like exchange_code() does, so every

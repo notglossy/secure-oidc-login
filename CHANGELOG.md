@@ -18,12 +18,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Login starts are limited only until the fixed window ends, without an extra lockout. Callbacks count only after state and browser cookie validation, including attempts with bad authorization codes. Invalid back-channel logout requests no longer block valid logouts from the same IP.
 - Trusted proxy mode now reads one configured header and counts `X-Forwarded-For` addresses from the right. Invalid header names or proxy counts trigger a log warning when the plugin falls back to the direct connection address.
 - Automatic refresh now clears shared tokens and signs the account out of all WordPress sessions, including password sessions, when the IdP returns `invalid_grant`. With Enforce Token Rotation enabled, a refresh response missing a refresh token or returning the unchanged token is a policy failure handled the same way immediately, including on background shutdown refreshes, with no retry grace period. Temporary outages allow retries for up to one hour after access token expiry before sign-out.
+- Sign-in redirects now include `Cache-Control: no-store` so browsers and shared caches do not store them, and diagnostic logging for failed sign-ins records only limited details.
 
 ### Fixed
 - Reset Identity Links now works with database drop-ins that omit `last_error`. If the plugin cannot verify the linked accounts or confirm cleanup, it stops before unlinking them. With those drop-ins, it reports success only after confirming that no links remain. (#107)
 - An unknown `kid` or invalid signature now triggers one verification retry with fresh keys when the cooldown allows. All JWKS fetches share a site-wide 60-second cooldown, including requests with an empty cache and failed fetches. Cached keys remain usable during the cooldown.
 - Signing out of one browser keeps shared tokens while other WordPress sessions remain, so those sessions still get refresh checks. Single Logout still sends the available `id_token_hint`.
 - A late refresh response or simultaneous logout no longer overwrites or clears the tokens from a newer sign-in.
+- Starting SSO before the plugin is fully configured returns you to the login page instead of showing an error, and does not interrupt normal password login.
+- UserInfo or profile responses with invalid field types now produce a clear sign-in error instead of failing unexpectedly. A UserInfo response containing only a matching subject identifier is still accepted when the other sign-in requirements are met.
 
 ### Upgrade notes
 - Before upgrading, check that your provider includes a matching `kid` in ID tokens and, if enabled, back-channel logout tokens. If it is missing, configure the provider to include it or contact your provider before upgrading. Verify another way to sign in as an administrator. See [JWKS Caching and Key Rotation](README.md#jwks-caching-and-key-rotation).

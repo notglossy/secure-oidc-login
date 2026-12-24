@@ -52,6 +52,13 @@ class OIDC_User_Handler {
 	 * @return WP_User|WP_Error WordPress user object or error.
 	 */
 	public function get_or_create_user( array $id_token_claims, array $userinfo = array() ): WP_User|WP_Error {
+		// SECURITY: Text claims used for identity, email and profile fields must be
+		// strings before merging or lookup; structured values fail closed.
+		$claim_error = $this->validate_text_claims( $id_token_claims, $userinfo );
+		if ( null !== $claim_error ) {
+			return $claim_error;
+		}
+
 		// SECURITY: Validate sub claim consistency per OIDC Core spec §5.3.4.
 		// The ID token's sub was cryptographically verified via JWT signature, but the
 		// UserInfo response is only authenticated by the bearer access token. If the
@@ -60,12 +67,7 @@ class OIDC_User_Handler {
 		// takeover. $userinfo is empty when no UserInfo endpoint is configured.
 		if ( ! empty( $userinfo ) && isset( $id_token_claims['sub'] )
 			&& ( $userinfo['sub'] ?? null ) !== $id_token_claims['sub'] ) {
-			$log_msg = sprintf(
-				'Sub claim mismatch between ID token and UserInfo (id_token sub: %s, userinfo sub: %s)',
-				$id_token_claims['sub'],
-				is_scalar( $userinfo['sub'] ?? null ) ? $userinfo['sub'] : '(missing or invalid)'
-			);
-			error_log( '[Secure OIDC Login] ' . $log_msg );
+			error_log( '[Secure OIDC Login] Authentication rejected: subject identifier mismatch between ID token and UserInfo.' );
 
 			return new WP_Error(
 				'oidc_sub_mismatch',
@@ -84,7 +86,7 @@ class OIDC_User_Handler {
 		// SECURITY: Taken from the validated ID token, never from UserInfo.
 		$issuer = (string) ( $id_token_claims['iss'] ?? '' );
 
-		if ( empty( $subject ) ) {
+		if ( ! is_string( $subject ) || '' === $subject ) {
 			return new WP_Error( 'oidc_error', __( 'Missing subject claim in token.', 'secure-oidc-login' ) );
 		}
 
@@ -103,14 +105,8 @@ class OIDC_User_Handler {
 		// cannot be checked. With no allowlist, linked users may omit email as before.
 		if ( $has_allowlist && ! $this->is_email_domain_allowed( $email ) ) {
 			// SECURITY: Log domain filtering rejections for security auditing
-			$domain  = substr( $email, strpos( $email, '@' ) + 1 );
-			$log_msg = sprintf(
-				'OIDC authentication blocked: email domain not allowed (email: %s, domain: %s, subject: %s)',
-				$email,
-				$domain,
-				$subject
-			);
-			error_log( '[Secure OIDC Login] ' . $log_msg );
+			$domain = substr( $email, strpos( $email, '@' ) + 1 );
+			error_log( '[Secure OIDC Login] OIDC authentication blocked: email domain not allowed.' );
 
 			return new WP_Error(
 				'oidc_domain_not_allowed',
@@ -179,10 +175,8 @@ class OIDC_User_Handler {
 
 				if ( false === $subject_stored ) {
 					$error_msg = sprintf(
-						'Failed to link OIDC identity to existing user (user_id: %d, email: %s, subject: %s)',
-						$user->ID,
-						$email,
-						$subject
+						'Failed to link OIDC identity to existing user (user_id: %d)',
+						$user->ID
 					);
 					error_log( '[Secure OIDC Login] ' . $error_msg );
 
@@ -300,8 +294,8 @@ class OIDC_User_Handler {
 			wp_delete_user( $user_id );
 
 			$error_msg = sprintf(
-				'Failed to store OIDC metadata for user (subject: %s, oidc_subject stored: %s, oidc_created stored: %s)',
-				$subject,
+				'Failed to store OIDC metadata for user (user_id: %d, oidc_subject stored: %s, oidc_created stored: %s)',
+				$user_id,
 				$subject_stored ? 'true' : 'false',
 				$created_stored ? 'true' : 'false'
 			);
@@ -327,9 +321,8 @@ class OIDC_User_Handler {
 		// Handle edge case: user was deleted between creation and retrieval (race condition or hook interference)
 		if ( false === $user ) {
 			$error_msg = sprintf(
-				'User object not found after creation (user_id: %d, subject: %s). This may indicate a race condition or problematic action hook.',
-				$user_id,
-				$subject
+				'User object not found after creation (user_id: %d). This may indicate a race condition or problematic action hook.',
+				$user_id
 			);
 			error_log( '[Secure OIDC Login] ' . $error_msg );
 
@@ -376,9 +369,8 @@ class OIDC_User_Handler {
 			// Profile updates are not critical - the user can still authenticate
 			if ( is_wp_error( $update_result ) ) {
 				$error_msg = sprintf(
-					'Failed to update user profile from OIDC claims (user_id: %d, error: %s)',
-					$user->ID,
-					$update_result->get_error_message()
+					'Failed to update user profile from OIDC claims (user_id: %d, reason: profile update failed)',
+					$user->ID
 				);
 				error_log( '[Secure OIDC Login] ' . $error_msg );
 			}
@@ -485,7 +477,7 @@ class OIDC_User_Handler {
 		}
 
 		// Try the 'name' claim (full name)
-		if ( ! empty( $claims['name'] ) ) {
+		if ( isset( $claims['name'] ) && is_string( $claims['name'] ) && '' !== $claims['name'] ) {
 			return $claims['name'];
 		}
 
@@ -506,7 +498,48 @@ class OIDC_User_Handler {
 		if ( '' === $claim_name ) {
 			$claim_name = $default_claim;
 		}
-		return isset( $claims[ $claim_name ] ) ? $claims[ $claim_name ] : '';
+		$value = $claims[ $claim_name ] ?? null;
+		return is_string( $value ) ? $value : '';
+	}
+
+	/**
+	 * Validate that text claims used for mapping are strings when present.
+	 *
+	 * Covers standard and configured claim names for email, username, given name,
+	 * family name and full name, from either the ID token or UserInfo. Missing or
+	 * null optional values and unrelated structured claims are left untouched.
+	 *
+	 * @param array<string, mixed> $id_token_claims Claims from the ID token.
+	 * @param array<string, mixed> $userinfo        Claims from UserInfo.
+	 * @return WP_Error|null WP_Error for non-string text claims, or null when valid.
+	 */
+	private function validate_text_claims( array $id_token_claims, array $userinfo ): ?WP_Error {
+		$claim_names = array( 'email', 'name', 'preferred_username', 'given_name', 'family_name' );
+
+		foreach (
+			array(
+				array( 'email_claim', 'email' ),
+				array( 'username_claim', 'preferred_username' ),
+				array( 'first_name_claim', 'given_name' ),
+				array( 'last_name_claim', 'family_name' ),
+			) as $mapping
+		) {
+			$configured    = $this->get_setting( $mapping[0] );
+			$claim_names[] = '' !== $configured ? $configured : $mapping[1];
+		}
+
+		foreach ( array_unique( $claim_names ) as $claim_name ) {
+			foreach ( array( $id_token_claims, $userinfo ) as $source ) {
+				if ( isset( $source[ $claim_name ] ) && ! is_string( $source[ $claim_name ] ) ) {
+					return new WP_Error(
+						'oidc_invalid_claim',
+						__( 'Authentication failed: identity claim has an invalid format.', 'secure-oidc-login' )
+					);
+				}
+			}
+		}
+
+		return null;
 	}
 
 	/**

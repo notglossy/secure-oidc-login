@@ -189,6 +189,36 @@ class OIDCUserOverridesTest extends OIDCTestCase
         $this->assertStringContainsString('email address not verified', $result->get_error_message());
     }
 
+    public function testMalformedEnvironmentMappedTextClaimIsRejected(): void
+    {
+        putenv('SECURE_OIDC_EMAIL_CLAIM=env_email');
+        putenv('SECURE_OIDC_FIRST_NAME_CLAIM=env_first_name');
+
+        Functions\when('get_option')->justReturn(['create_users' => true]);
+        Functions\expect('wp_insert_user')->never();
+
+        $handler = new OIDC_User_Handler();
+        $result = $handler->get_or_create_user([
+            'sub' => 'subject-123',
+            'iss' => 'https://idp.example.com',
+            'env_email' => ['not-a-string'],
+            'env_first_name' => 'ValidName',
+        ]);
+
+        $this->assertInstanceOf(WP_Error::class, $result);
+        $this->assertSame('oidc_invalid_claim', $result->get_error_code());
+
+        $result = $handler->get_or_create_user([
+            'sub' => 'subject-123',
+            'iss' => 'https://idp.example.com',
+            'env_email' => 'valid@example.com',
+            'env_first_name' => ['not-a-string'],
+        ], ['sub' => 'subject-123', 'env_first_name' => ['not-a-string']]);
+
+        $this->assertInstanceOf(WP_Error::class, $result);
+        $this->assertSame('oidc_invalid_claim', $result->get_error_code());
+    }
+
     public function testFalseEnvironmentDisablesEmailVerificationRequirement(): void
     {
         putenv('SECURE_OIDC_REQUIRE_VERIFIED_EMAIL=false');

@@ -637,7 +637,7 @@ class Secure_OIDC_Login {
 		if ( $this->rate_limiter->is_rate_limited( 'login' ) ) {
 			$expiry = $this->rate_limiter->get_lockout_expiry( 'login' );
 			if ( false !== $expiry ) {
-				$this->redirect_rate_limited( $expiry - time() );
+				$this->redirect_rate_limited();
 			} else {
 				$this->handle_error( 'rate_limited' );
 			}
@@ -654,7 +654,8 @@ class Secure_OIDC_Login {
 		$authorization_endpoint = self::get_setting( 'authorization_endpoint', $options );
 
 		if ( empty( $client_id ) || empty( $authorization_endpoint ) ) {
-			wp_die( esc_html__( 'OIDC is not properly configured.', 'secure-oidc-login' ) );
+			$this->handle_error( 'not_configured' );
+			return;
 		}
 
 		// Get state/nonce TTL from environment or use default (5 minutes)
@@ -766,6 +767,7 @@ class Secure_OIDC_Login {
 
 		$auth_url = $this->build_query_url( $authorization_endpoint, $auth_params );
 
+		$this->send_no_store_header();
 		wp_redirect( $auth_url ); // phpcs:ignore WordPress.Security.SafeRedirect.wp_redirect_wp_redirect -- Redirect to the external IdP authorization endpoint; wp_safe_redirect() would reject the off-site host.
 		exit;
 	}
@@ -829,7 +831,7 @@ class Secure_OIDC_Login {
 
 			$expiry = $this->rate_limiter->get_lockout_expiry( 'callback' );
 			if ( false !== $expiry ) {
-				$this->redirect_rate_limited( $expiry - time() );
+				$this->redirect_rate_limited();
 			} else {
 				$this->handle_error( 'rate_limited' );
 			}
@@ -856,25 +858,18 @@ class Secure_OIDC_Login {
 
 		if ( '' !== $response_iss ) {
 			if ( empty( $expected_issuer ) || $response_iss !== $expected_issuer ) {
-				$this->handle_error( 'issuer_mismatch', sprintf( 'Response iss %s does not match configured issuer.', $response_iss ) );
+				$this->handle_error( 'issuer_mismatch' );
 				return;
 			}
 		} elseif ( self::requires_response_iss( $options, $expected_issuer ) ) {
-			$this->handle_error( 'issuer_mismatch', 'Missing iss parameter in authorization response.' );
+			$this->handle_error( 'issuer_mismatch' );
 			return;
 		}
 
-		// Check for errors returned by the IdP
+		// Check for errors returned by the IdP. Never log or reflect the provider's
+		// free-text error_description: it is attacker-influenceable and may carry PII.
 		if ( ! empty( $_GET['error'] ) ) {
-			// Keep if-then for nested condition clarity
-			if ( ! empty( $_GET['error_description'] ) ) {
-				$error_description = sanitize_text_field( wp_unslash( $_GET['error_description'] ) );
-			} else {
-				$error_description = sanitize_text_field( wp_unslash( $_GET['error'] ) );
-			}
-			// SECURITY: The IdP-provided description is logged, never reflected on the
-			// login page — it is attacker-influenceable via crafted redirect URIs.
-			$this->handle_error( 'idp_error', $error_description );
+			$this->handle_error( 'idp_error' );
 			return;
 		}
 
@@ -900,7 +895,7 @@ class Secure_OIDC_Login {
 		$tokens = $this->client->exchange_code( $code, $code_verifier );
 
 		if ( is_wp_error( $tokens ) ) {
-			$this->handle_error( 'token_exchange_failed', $tokens->get_error_message() );
+			$this->handle_error( 'token_exchange_failed' );
 			return;
 		}
 
@@ -917,7 +912,7 @@ class Secure_OIDC_Login {
 		$id_token_claims = $this->client->validate_id_token( $tokens['id_token'], $nonce, $code, $tokens['access_token'] );
 
 		if ( is_wp_error( $id_token_claims ) ) {
-			$this->handle_error( 'token_validation_failed', $id_token_claims->get_error_message() );
+			$this->handle_error( 'token_validation_failed' );
 			return;
 		}
 
@@ -928,7 +923,7 @@ class Secure_OIDC_Login {
 		$acr_result = $this->client->validate_acr_claim( $id_token_claims, $options );
 
 		if ( is_wp_error( $acr_result ) ) {
-			$this->handle_error( 'acr_failed', $acr_result->get_error_message() );
+			$this->handle_error( 'acr_failed' );
 			return;
 		}
 
@@ -936,7 +931,7 @@ class Secure_OIDC_Login {
 		$auth_time_result = $this->client->validate_auth_time( $id_token_claims, $options );
 
 		if ( is_wp_error( $auth_time_result ) ) {
-			$this->handle_error( 'auth_time_failed', $auth_time_result->get_error_message() );
+			$this->handle_error( 'auth_time_failed' );
 			return;
 		}
 
@@ -944,7 +939,7 @@ class Secure_OIDC_Login {
 		$userinfo = $this->client->get_userinfo( $tokens['access_token'] );
 
 		if ( is_wp_error( $userinfo ) ) {
-			$this->handle_error( 'userinfo_failed', $userinfo->get_error_message() );
+			$this->handle_error( 'userinfo_failed' );
 			return;
 		}
 
@@ -952,7 +947,7 @@ class Secure_OIDC_Login {
 		$user = $this->user_handler->get_or_create_user( $id_token_claims, $userinfo );
 
 		if ( is_wp_error( $user ) ) {
-			$this->handle_error( 'user_provisioning_failed', $user->get_error_message() );
+			$this->handle_error( 'user_provisioning_failed' );
 			return;
 		}
 
@@ -995,10 +990,7 @@ class Secure_OIDC_Login {
 		// cookie creation. It is released before handle_error() or wp_login.
 		$login_error = $this->establish_login_session( $user, $tokens_to_store, $id_token_claims, $remember );
 		if ( '' !== $login_error ) {
-			$this->handle_error(
-				$login_error,
-				'token_storage_failed' === $login_error ? '' : 'Session claim contended during sign-in.'
-			);
+			$this->handle_error( $login_error );
 			return;
 		}
 
@@ -1021,6 +1013,7 @@ class Secure_OIDC_Login {
 
 		// Use wp_redirect() since we've already validated the URL with wp_validate_redirect()
 		// wp_safe_redirect() can fail in some edge cases even with valid URLs
+		$this->send_no_store_header();
 		if ( ! wp_redirect( $redirect_url ) ) { // phpcs:ignore WordPress.Security.SafeRedirect.wp_redirect_wp_redirect -- URL already constrained by wp_validate_redirect() above.
 			// Fallback: If redirect fails (headers already sent), display a link
 			wp_die(
@@ -1450,39 +1443,42 @@ class Secure_OIDC_Login {
 
 	/**
 	 * Redirect to login page with the rate-limited error code.
-	 *
-	 * @param int $wait_time Seconds remaining in the lockout window.
 	 */
-	private function redirect_rate_limited( int $wait_time ): void {
-		// Log-only context; no i18n needed for operator logs.
-		$this->handle_error( 'rate_limited', sprintf( 'Rate limited for %d more seconds.', $wait_time ) );
+	private function redirect_rate_limited(): void {
+		$this->handle_error( 'rate_limited' );
+	}
+
+	/**
+	 * Emit an explicit no-store directive before login redirects.
+	 *
+	 * Login initiation and callback redirects must never be cached by browsers or
+	 * shared caches, including logged-out responses that WordPress does not send
+	 * no-cache headers for on every configuration.
+	 */
+	private function send_no_store_header(): void {
+		if ( ! headers_sent() ) {
+			header( 'Cache-Control: no-store' );
+		}
 	}
 
 	/**
 	 * Redirect to login page with an OIDC error code.
 	 *
-	 * SECURITY: Only short error codes travel through the redirect URL; they are
-	 * mapped to fixed messages by display_login_errors(). Dynamic detail (IdP
-	 * error_description, WP_Error messages) is logged server-side instead, so an
-	 * attacker cannot reflect arbitrary text on the login page via crafted links.
+	 * SECURITY: Only controlled error codes travel through the redirect URL (mapped
+	 * to fixed messages by display_login_errors()) and appear in server logs.
+	 * IdP error descriptions, issuer values and WP_Error messages can contain
+	 * attacker-controlled text or personal data and are deliberately never logged
+	 * here; the fixed error code itself is the diagnostic.
 	 *
-	 * @param string $code        Error code mapped by get_error_message().
-	 * @param string $log_context Optional dynamic detail for the server error log.
+	 * @param string $code Error code mapped by get_error_message().
 	 */
-	private function handle_error( string $code, string $log_context = '' ): void {
-		if ( '' !== $log_context ) {
-			// SECURITY: Neutralize CR/LF so attacker-controlled context (e.g. the iss
-			// query parameter) cannot forge additional log lines.
-			$log_context = str_replace(
-				array( "\r", "\n" ),
-				array( '\r', '\n' ),
-				$log_context
-			);
-			error_log( sprintf( '[Secure OIDC Login] Sign-in error [%s]: %s', $code, $log_context ) );
-		}
+	private function handle_error( string $code ): void {
+		error_log( sprintf( '[Secure OIDC Login] Sign-in error [%s]', $code ) );
 
 		$login_url = wp_login_url();
 		$login_url = add_query_arg( 'oidc_error', rawurlencode( $code ), $login_url );
+
+		$this->send_no_store_header();
 
 		// Use wp_redirect() instead of wp_safe_redirect() since wp_login_url() is always safe
 		if ( ! wp_redirect( $login_url ) ) { // phpcs:ignore WordPress.Security.SafeRedirect.wp_redirect_wp_redirect -- Target is wp_login_url() (always same-site); see note above on wp_safe_redirect() edge cases.

@@ -557,6 +557,7 @@ This does not sign the user out. To do that as well, run `wp user session destro
 - Client secrets are stored in the WordPress database (consider using environment variables for sensitive deployments)
 - Environment variables can be used to keep credentials out of the database entirely
 - **Rate limiting** applies to login starts, browser-bound callbacks and discovery, not valid back-channel logouts
+- Sign-in redirects are sent with `Cache-Control: no-store` so browsers and proxies do not cache them, and diagnostic logs for failed sign-ins record only limited details
 - **SSRF protection** via `wp_safe_remote_get/post` blocks requests to internal IPs and non-standard ports
 - For intranet identity providers, use the `http_request_host_is_external` WordPress filter
 - **Object-cache note:** rate limiting uses transients, which a persistent object cache (memcached, some Redis configs) may evict under memory pressure before their expiry. On cache-backed sites, rate limiting is best-effort — signature verification, nonce binding, and PKCE do not depend on it. The back-channel logout jti replay cache is stored as database options and is not affected by cache eviction.
@@ -573,7 +574,7 @@ This does not sign the user out. To do that as well, run `wp user session destro
 
 4. **"Your email domain is not authorized"**: The user's email domain is not in the allowed list. Check the "Allowed Email Domains" setting or `SECURE_OIDC_ALLOWED_EMAIL_DOMAINS` environment variable. Wildcards like `*.example.com` can be used to allow all subdomains.
 
-5. **Login button not appearing**: Ensure Client ID and Authorization Endpoint are configured.
+5. **Login button not appearing**: Ensure Client ID and Authorization Endpoint are configured. If someone starts SSO before setup is complete, they are returned to the login page and can still sign in with a WordPress password.
 
 6. **"Too many login attempts"**: For login starts, wait until the current window ends (at most 5 minutes by default). Callback lockouts last 15 minutes by default. If unrelated visitors share a limit, check your [proxy settings](#reverse-proxy--load-balancer-configuration).
 
@@ -586,6 +587,8 @@ This does not sign the user out. To do that as well, run `wp user session destro
        return $external;
    }, 10, 2);
    ```
+
+8. **Clean error after returning from the identity provider**: The UserInfo or profile response contained invalid field types. Check that the provider returns profile claims (such as `email` or `name`) as strings. A UserInfo response with only a matching `sub` claim is accepted as long as the other sign-in requirements (such as email availability or an allowed email domain) are met.
 
 ### Debug Mode
 

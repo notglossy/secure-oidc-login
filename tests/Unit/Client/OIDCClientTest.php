@@ -332,6 +332,247 @@ class OIDCClientTest extends OIDCTestCase
     }
 
     /**
+     * UserInfo must only return non-empty JSON objects (never scalars, null or lists).
+     *
+     * @dataProvider invalidUserInfoBodyProvider
+     */
+    public function testGetUserinfoRejectsNonObjectBodies(string $body): void
+    {
+        Functions\when('wp_safe_remote_get')->justReturn([
+            'body' => $body,
+            'response' => ['code' => 200]
+        ]);
+
+        $result = $this->client->get_userinfo('access-token');
+
+        $this->assertInstanceOf(WP_Error::class, $result);
+        $this->assertSame('Invalid userinfo response.', $result->get_error_message());
+    }
+
+    public static function invalidUserInfoBodyProvider(): array
+    {
+        return [
+            'string scalar' => ['"hello"'],
+            'int scalar' => ['12345'],
+            'true scalar' => ['true'],
+            'false scalar' => ['false'],
+            'null literal' => ['null'],
+            'empty string' => ['""'],
+            'zero scalar' => ['0'],
+            'empty array' => ['[]'],
+            'empty object' => ['{}'],
+            'list of ints' => ['[1,2,3]'],
+            'list of strings' => ['["sub"]'],
+            'malformed json' => ['{"sub":"user-123"'],
+        ];
+    }
+
+    /**
+     * Valid UserInfo objects, including a sub-only object, are preserved.
+     */
+    public function testGetUserinfoPreservesValidObjectsIncludingSubOnly(): void
+    {
+        Functions\when('wp_safe_remote_get')->justReturn([
+            'body' => '{"sub":"user-123"}',
+            'response' => ['code' => 200]
+        ]);
+        $this->assertSame(['sub' => 'user-123'], $this->client->get_userinfo('access-token'));
+
+        Functions\when('wp_safe_remote_get')->justReturn([
+            'body' => '{"sub":"user-123","email":"user@example.com"}',
+            'response' => ['code' => 200]
+        ]);
+        $this->assertSame(
+            ['sub' => 'user-123', 'email' => 'user@example.com'],
+            $this->client->get_userinfo('access-token')
+        );
+    }
+
+    /**
+     * Token exchange, refresh and UserInfo logs must not contain bodies, provider
+     * descriptions, raw transport errors, content-type values or claim values,
+     * and must retain HTTP status plus only allowlisted/fixed codes.
+     *
+     * @dataProvider clientLogSafetyProvider
+     */
+    public function testClientFailureLogsContainOnlySafeStatusAndCodes(
+        string $method,
+        $response,
+        string $contentType,
+        string $expectedFragment,
+        array $forbidden
+    ): void {
+        Functions\when('is_wp_error')->alias(fn($thing) => $thing instanceof WP_Error);
+        $target = 'userinfo' === $method ? 'wp_safe_remote_get' : 'wp_safe_remote_post';
+        Functions\when($target)->justReturn($response);
+        Functions\when('wp_remote_retrieve_header')->justReturn($contentType);
+
+        $logFile = tempnam(sys_get_temp_dir(), 'oidc-client-log-');
+        $previousLog = ini_set('error_log', $logFile);
+        try {
+            if ('exchange' === $method) {
+                $result = $this->client->exchange_code('sensitive-auth-code');
+            } elseif ('refresh' === $method) {
+                $result = $this->client->refresh_token('sensitive-refresh-token');
+            } else {
+                $result = $this->client->get_userinfo('sensitive-access-token');
+            }
+
+            $this->assertInstanceOf(WP_Error::class, $result);
+            $log = (string) file_get_contents($logFile);
+            if ('' === $expectedFragment) {
+                $this->assertSame('', $log);
+            } else {
+                $this->assertStringContainsString($expectedFragment, $log);
+            }
+            foreach ($forbidden as $needle) {
+                $this->assertStringNotContainsString($needle, $log);
+                $this->assertStringNotContainsString($needle, $result->get_error_message());
+            }
+        } finally {
+            ini_set('error_log', $previousLog);
+            unlink($logFile);
+        }
+    }
+
+    public static function clientLogSafetyProvider(): array
+    {
+        $secret = 'leak-canary-9f8e7d';
+        $badTypeBody = json_encode([
+            'access_token' => $secret,
+            'id_token' => $secret,
+            'token_type' => $secret,
+        ]);
+        $arrayTypeBody = json_encode([
+            'access_token' => $secret,
+            'id_token' => $secret,
+            'token_type' => [$secret],
+        ]);
+
+        return [
+            'exchange transport' => [
+                'exchange',
+                new WP_Error('http_request_failed', 'cURL error: ' . $secret),
+                'application/json',
+                'transport_error',
+                [$secret],
+            ],
+            'exchange wrong media 200' => [
+                'exchange',
+                ['body' => $secret, 'response' => ['code' => 200]],
+                'text/html; charset=' . $secret,
+                'unexpected_content_type (HTTP status: 200)',
+                [$secret],
+            ],
+            'exchange provider description' => [
+                'exchange',
+                ['body' => json_encode(['error' => 'invalid_grant', 'error_description' => $secret]), 'response' => ['code' => 400]],
+                'application/json',
+                'invalid_grant (HTTP status: 400)',
+                [$secret],
+            ],
+            'exchange arbitrary error field' => [
+                'exchange',
+                ['body' => json_encode(['error' => $secret]), 'response' => ['code' => 400]],
+                'application/json',
+                'unknown_error (HTTP status: 400)',
+                [$secret],
+            ],
+            'exchange array error field' => [
+                'exchange',
+                ['body' => json_encode(['error' => [$secret]]), 'response' => ['code' => 400]],
+                'application/json',
+                'unknown_error (HTTP status: 400)',
+                [$secret],
+            ],
+            'exchange scalar error json' => [
+                'exchange',
+                ['body' => json_encode($secret), 'response' => ['code' => 400]],
+                'application/json',
+                'unknown_error (HTTP status: 400)',
+                [$secret],
+            ],
+            'exchange sensitive token type' => [
+                'exchange',
+                ['body' => $badTypeBody, 'response' => ['code' => 200]],
+                'application/json',
+                '',
+                [$secret],
+            ],
+            'exchange malformed token type' => [
+                'exchange',
+                ['body' => $arrayTypeBody, 'response' => ['code' => 200]],
+                'application/json',
+                '',
+                [$secret],
+            ],
+            'refresh transport' => [
+                'refresh',
+                new WP_Error('http_request_failed', 'cURL error: ' . $secret),
+                'application/json',
+                'transport_error',
+                [$secret],
+            ],
+            'refresh wrong media 200' => [
+                'refresh',
+                ['body' => $secret, 'response' => ['code' => 200]],
+                'text/html; charset=' . $secret,
+                'unexpected_content_type (HTTP status: 200)',
+                [$secret],
+            ],
+            'refresh wrong media 400' => [
+                'refresh',
+                ['body' => $secret, 'response' => ['code' => 400]],
+                'application/problem+json',
+                'unexpected_content_type (HTTP status: 400)',
+                [$secret],
+            ],
+            'refresh arbitrary error code' => [
+                'refresh',
+                ['body' => json_encode(['error' => $secret, 'error_description' => $secret]), 'response' => ['code' => 400]],
+                'application/json',
+                'unknown_error (HTTP status: 400)',
+                [$secret],
+            ],
+            'refresh 503 description' => [
+                'refresh',
+                ['body' => json_encode(['error' => 'server_error', 'error_description' => $secret]), 'response' => ['code' => 503]],
+                'application/json',
+                'http_status_error (HTTP status: 503)',
+                [$secret],
+            ],
+            'userinfo transport' => [
+                'userinfo',
+                new WP_Error('http_request_failed', 'cURL error: ' . $secret),
+                'application/json',
+                'transport_error',
+                [$secret],
+            ],
+            'userinfo wrong media 200' => [
+                'userinfo',
+                ['body' => '{"sub":"' . $secret . '"}', 'response' => ['code' => 200]],
+                'text/plain; ' . $secret,
+                'unexpected_content_type (HTTP status: 200)',
+                [$secret],
+            ],
+            'userinfo non-200 body' => [
+                'userinfo',
+                ['body' => '{"error":"' . $secret . '"}', 'response' => ['code' => 401]],
+                'application/json',
+                'http_status_error (HTTP status: 401)',
+                [$secret],
+            ],
+            'userinfo invalid list body' => [
+                'userinfo',
+                ['body' => json_encode([$secret]), 'response' => ['code' => 200]],
+                'application/json',
+                'invalid_response (HTTP status: 200)',
+                [$secret],
+            ],
+        ];
+    }
+
+    /**
      * Test refresh_token returns error when token endpoint not configured.
      */
     public function testRefreshTokenReturnsErrorWhenEndpointNotConfigured(): void
