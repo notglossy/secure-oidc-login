@@ -113,6 +113,13 @@ class OIDC_Token_Refresh {
 	private ?int $deferred_user_id = null;
 
 	/**
+	 * Request-local credential snapshots from failed last-session logouts.
+	 *
+	 * @var array<int, string>
+	 */
+	private array $deferred_logout_cleanup = array();
+
+	/**
 	 * Initialize the token refresh handler.
 	 *
 	 * @param OIDC_Client        $client        The OIDC client for token operations.
@@ -163,17 +170,19 @@ class OIDC_Token_Refresh {
 	 * ':enforcing' commit/revocation or ':session' writer.
 	 * Retries only on contention (0 affected rows), never on SQL failure.
 	 *
-	 * @param int $user_id The WordPress user ID.
+	 * @param int  $user_id The WordPress user ID.
+	 * @param bool $wait    Whether to retry contention before giving up.
 	 * @return string|false|null Owner token on success, false on database failure, null on contention.
 	 */
-	public function acquire_session_lock( int $user_id ): string|false|null {
+	public function acquire_session_lock( int $user_id, bool $wait = true ): string|false|null {
 		global $wpdb;
 		if ( ! is_object( $wpdb ) || empty( $wpdb->options ) || ! method_exists( $wpdb, 'prepare' ) || ! method_exists( $wpdb, 'query' ) ) {
 			return false;
 		}
 
-		$key = self::REFRESH_LOCK_PREFIX . $user_id;
-		for ( $attempt = 0; $attempt < 6; ++$attempt ) {
+		$key      = self::REFRESH_LOCK_PREFIX . $user_id;
+		$attempts = $wait ? 6 : 1;
+		for ( $attempt = 0; $attempt < $attempts; ++$attempt ) {
 			if ( 0 < $attempt ) {
 				usleep( 50000 ); // Bounded short wait: at most 250 ms total between retries.
 			}
@@ -298,46 +307,117 @@ class OIDC_Token_Refresh {
 			return;
 		}
 
+		$this->register_deferred_session_work();
 		$this->deferred_user_id = $user_id;
-
-		// Latest possible priority: the response handoff below discards any
-		// output produced afterwards, so every other shutdown callback (which
-		// may still produce output) must run before the connection is handed
-		// back to the client.
-		add_action( 'shutdown', array( $this, 'run_deferred_refresh' ), PHP_INT_MAX );
 	}
 
 	/**
-	 * Execute the deferred token refresh on shutdown.
+	 * Claim the session for logout, scheduling one retry on a database error.
 	 *
-	 * Hands the finished response back to the client first - under PHP-FPM
-	 * and LiteSpeed this closes the connection so the browser renders
-	 * immediately while the IdP round trip continues in the background
-	 * (other SAPIs keep the connection open, but the page content has
-	 * already been generated and sent). Then re-runs the full
-	 * maybe_refresh() checks: a concurrent request may already have
-	 * refreshed the token, in which case this no-ops. The same session
-	 * revocation and retry policy applies even after the response is sent.
+	 * @param int  $user_id     The WordPress user ID.
+	 * @param bool $allow_retry Whether this logout is responsible for cleanup.
+	 * @return string|false|null Session lock result.
+	 */
+	public function acquire_logout_session_lock( int $user_id, bool $allow_retry ): string|false|null {
+		global $wpdb;
+		if ( ! $allow_retry || ! is_object( $wpdb ) || ! method_exists( $wpdb, 'suppress_errors' )
+			|| ( ! function_exists( 'fastcgi_finish_request' ) && ! function_exists( 'litespeed_finish_request' ) ) ) {
+			return $this->acquire_session_lock( $user_id );
+		}
+
+		$previous = $wpdb->suppress_errors();
+		try {
+			$snapshot = $this->token_manager->get_last_session_snapshot( $user_id );
+			$owner    = $this->acquire_session_lock( $user_id );
+			if ( false === $owner && null !== $snapshot ) {
+				$this->defer_logout_cleanup( $user_id, $snapshot );
+			}
+			return $owner;
+		} finally {
+			$wpdb->suppress_errors( $previous );
+		}
+	}
+
+	/**
+	 * Retry a verified last-session logout once after a failed database claim.
 	 *
-	 * @since 1.4.0
+	 * @param int    $user_id  The WordPress user ID.
+	 * @param string $snapshot Pending credential fingerprint.
+	 */
+	private function defer_logout_cleanup( int $user_id, string $snapshot ): void {
+		$this->register_deferred_session_work();
+		$this->deferred_logout_cleanup[ $user_id ] ??= $snapshot;
+	}
+
+	/**
+	 * Share a single response handoff for deferred cleanup and refresh.
+	 */
+	private function register_deferred_session_work(): void {
+		if ( null === $this->deferred_user_id && ! $this->deferred_logout_cleanup ) {
+			// Let other shutdown callbacks finish producing output first.
+			add_action( 'shutdown', array( $this, 'run_deferred_session_work' ), PHP_INT_MAX );
+		}
+	}
+
+	/**
+	 * Run deferred logout cleanup before refresh, after handing off the response
+	 * when supported. Refresh still runs on servers without a finish function.
 	 *
 	 * @return void
 	 */
-	public function run_deferred_refresh(): void {
-		if ( null === $this->deferred_user_id ) {
+	public function run_deferred_session_work(): void {
+		if ( null === $this->deferred_user_id && ! $this->deferred_logout_cleanup ) {
 			return;
 		}
 
-		$user_id                = $this->deferred_user_id;
-		$this->deferred_user_id = null;
+		$user_id                       = $this->deferred_user_id;
+		$this->deferred_user_id        = null;
+		$cleanup                       = $this->deferred_logout_cleanup;
+		$this->deferred_logout_cleanup = array();
 
+		$response_finished = false;
 		if ( function_exists( 'fastcgi_finish_request' ) ) {
-			fastcgi_finish_request();
+			$response_finished = fastcgi_finish_request();
 		} elseif ( function_exists( 'litespeed_finish_request' ) ) {
-			litespeed_finish_request();
+			$response_finished = litespeed_finish_request();
 		}
 
-		$this->maybe_refresh( $user_id );
+		if ( $response_finished ) {
+			foreach ( $cleanup as $logout_user_id => $snapshot ) {
+				$this->retry_logout_cleanup( $logout_user_id, $snapshot );
+			}
+		}
+		if ( null !== $user_id ) {
+			$this->maybe_refresh( $user_id );
+		}
+	}
+
+	/**
+	 * Recheck the last-session snapshot under the claim and retire only those credentials.
+	 *
+	 * @param int    $user_id  The WordPress user ID.
+	 * @param string $snapshot Snapshot taken before the failed claim.
+	 */
+	private function retry_logout_cleanup( int $user_id, string $snapshot ): void {
+		global $wpdb;
+		$previous = $wpdb->suppress_errors();
+		try {
+			$owner = $this->acquire_session_lock( $user_id, false );
+			if ( ! is_string( $owner ) ) {
+				return;
+			}
+
+			try {
+				if ( ! WP_Session_Tokens::get_instance( $user_id )->get_all()
+					&& $snapshot === $this->token_manager->get_last_session_snapshot( $user_id ) ) {
+					$this->token_manager->clear_last_session_tokens( $user_id, self::REFRESH_LOCK_PREFIX . $user_id, $owner );
+				}
+			} finally {
+				$this->release_session_lock( $user_id, $owner );
+			}
+		} finally {
+			$wpdb->suppress_errors( $previous );
+		}
 	}
 
 	/**

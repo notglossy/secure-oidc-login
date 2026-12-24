@@ -156,6 +156,8 @@ If a provider URL or client credential fails validation when you save, the setti
 
 WordPress sessions for one account share the tokens from its latest OIDC sign-in. Signing out in one browser keeps those tokens while another WordPress session remains, so refresh checks can continue. With **Single Logout** enabled, the plugin still sends the available ID token as `id_token_hint` to the IdP.
 
+If a temporary database error prevents credential cleanup on the last sign-out, supported hosts (PHP-FPM and LiteSpeed) try once more after sending the response. The retry leaves credentials alone if another session exists, the stored credentials changed, or cleanup cannot be verified. It is not queued for later requests.
+
 If you sign in again while a refresh is in progress, the plugin ignores the old refresh response. A rejection of the previous token cannot sign you out of the new session.
 
 With **Enable Auto Token Refresh** turned on:

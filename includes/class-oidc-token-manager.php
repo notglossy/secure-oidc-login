@@ -63,6 +63,19 @@ class OIDC_Token_Manager {
 	const META_REFRESH_TOKEN_HASH = 'oidc_refresh_token_hash';
 
 	/**
+	 * Shared credentials and their associated token metadata.
+	 *
+	 * @var list<string>
+	 */
+	private const TOKEN_META_KEYS = array(
+		self::META_ACCESS_TOKEN,
+		self::META_ID_TOKEN,
+		self::META_REFRESH_TOKEN,
+		self::META_EXPIRES_AT,
+		self::META_REFRESH_TOKEN_HASH,
+	);
+
+	/**
 	 * Default token expiration in seconds if not provided by IdP.
 	 *
 	 * @var int
@@ -285,6 +298,70 @@ class OIDC_Token_Manager {
 	}
 
 	/**
+	 * Fingerprint the currently stored credentials for an account with no sessions.
+	 *
+	 * Read the credential rows and core session row together, directly from the
+	 * database. A cache miss or failed metadata read is not proof of no sessions.
+	 * Other session backends cannot be checked by the guarded delete.
+	 *
+	 * @param int $user_id The WordPress user ID.
+	 * @return string|null Snapshot, or null when cleanup cannot be verified.
+	 */
+	public function get_last_session_snapshot( int $user_id ): ?string {
+		global $wpdb;
+		if ( ! is_object( $wpdb ) || empty( $wpdb->usermeta ) || ! method_exists( $wpdb, 'prepare' ) || ! method_exists( $wpdb, 'get_results' )
+			|| get_class( WP_Session_Tokens::get_instance( $user_id ) ) !== WP_User_Meta_Session_Tokens::class ) {
+			return null;
+		}
+
+		$args = array_merge( array( $user_id ), self::TOKEN_META_KEYS );
+
+		$rows = $wpdb->get_results(
+			$wpdb->prepare( // phpcs:ignore WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- The argument array includes the five token keys.
+				"SELECT umeta_id, meta_key, meta_value FROM {$wpdb->usermeta}
+				WHERE user_id = %d AND meta_key IN ('session_tokens', %s, %s, %s, %s, %s) ORDER BY umeta_id",
+				$args
+			)
+		);
+		// Core removes the session row when the last session is destroyed. A
+		// remaining row (even if stale) or an empty/failed read cannot authorize a retry.
+		if ( ! $rows || ! empty( $wpdb->last_error ) || in_array( 'session_tokens', array_column( $rows, 'meta_key' ), true ) ) {
+			return null;
+		}
+
+		$snapshot = wp_json_encode( $rows );
+		return false === $snapshot ? null : hash( 'sha256', $snapshot );
+	}
+
+	/**
+	 * Delete a verified logout snapshot only while the claim and absence of
+	 * sessions still hold. Both checks are part of the deletion so a stalled
+	 * request cannot delete credentials after its lock has been replaced.
+	 *
+	 * @param int    $user_id  The WordPress user ID.
+	 * @param string $lock_key Session lock option name.
+	 * @param string $owner    Verified session lock owner.
+	 */
+	public function clear_last_session_tokens( int $user_id, string $lock_key, string $owner ): void {
+		global $wpdb;
+		$args    = array_merge( array( $lock_key, $owner, $user_id ), self::TOKEN_META_KEYS );
+		$deleted = $wpdb->query(
+			$wpdb->prepare( // phpcs:ignore WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- The argument array includes the five token keys.
+				"DELETE credentials FROM {$wpdb->usermeta} AS credentials
+				INNER JOIN {$wpdb->options} AS claim ON claim.option_name = %s AND BINARY claim.option_value = %s
+				LEFT JOIN {$wpdb->usermeta} AS sessions
+					ON sessions.user_id = credentials.user_id AND sessions.meta_key = 'session_tokens'
+				WHERE credentials.user_id = %d AND credentials.meta_key IN (%s, %s, %s, %s, %s)
+					AND sessions.umeta_id IS NULL",
+				$args
+			)
+		);
+		if ( false === $deleted ) {
+			error_log( '[Secure OIDC Login] Logout cleanup retry failed' );
+		}
+	}
+
+	/**
 	 * Clear all OIDC tokens for a user.
 	 *
 	 * Called during logout to ensure tokens are properly cleaned up.
@@ -293,11 +370,9 @@ class OIDC_Token_Manager {
 	 * @return void
 	 */
 	public function clear_tokens( int $user_id ): void {
-		delete_user_meta( $user_id, self::META_ACCESS_TOKEN );
-		delete_user_meta( $user_id, self::META_ID_TOKEN );
-		delete_user_meta( $user_id, self::META_REFRESH_TOKEN );
-		delete_user_meta( $user_id, self::META_EXPIRES_AT );
-		delete_user_meta( $user_id, self::META_REFRESH_TOKEN_HASH );
+		foreach ( self::TOKEN_META_KEYS as $meta_key ) {
+			delete_user_meta( $user_id, $meta_key );
+		}
 	}
 
 	/**
@@ -306,15 +381,7 @@ class OIDC_Token_Manager {
 	 * @return bool False if any of the tokens could not be deleted.
 	 */
 	public function clear_all_tokens(): bool {
-		$keys = array(
-			self::META_ACCESS_TOKEN,
-			self::META_ID_TOKEN,
-			self::META_REFRESH_TOKEN,
-			self::META_EXPIRES_AT,
-			self::META_REFRESH_TOKEN_HASH,
-		);
-
-		foreach ( $keys as $key ) {
+		foreach ( self::TOKEN_META_KEYS as $key ) {
 			if ( ! OIDC_User_Index::delete_for_all_users( $key ) ) {
 				return false;
 			}
