@@ -309,45 +309,58 @@ class OIDC_Token_Manager {
 	 */
 	public function get_last_session_snapshot( int $user_id ): ?string {
 		global $wpdb;
-		if ( ! is_object( $wpdb ) || empty( $wpdb->usermeta ) || ! method_exists( $wpdb, 'prepare' ) || ! method_exists( $wpdb, 'get_results' )
+		if ( ! is_object( $wpdb ) || empty( $wpdb->usermeta ) || ! method_exists( $wpdb, 'prepare' ) || ! method_exists( $wpdb, 'get_var' )
 			|| get_class( WP_Session_Tokens::get_instance( $user_id ) ) !== WP_User_Meta_Session_Tokens::class ) {
 			return null;
 		}
 
-		$args = array_merge( array( $user_id ), self::TOKEN_META_KEYS );
-
-		$rows = $wpdb->get_results(
-			$wpdb->prepare( // phpcs:ignore WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- The argument array includes the five token keys.
-				"SELECT umeta_id, meta_key, meta_value FROM {$wpdb->usermeta}
-				WHERE user_id = %d AND meta_key IN ('session_tokens', %s, %s, %s, %s, %s) ORDER BY umeta_id",
-				$args
-			)
-		);
-		// Core removes the session row when the last session is destroyed. A
-		// remaining row (even if stale) or an empty/failed read cannot authorize a retry.
-		if ( ! $rows || ! empty( $wpdb->last_error ) || in_array( 'session_tokens', array_column( $rows, 'meta_key' ), true ) ) {
-			return null;
-		}
-
-		$snapshot = wp_json_encode( $rows );
-		return false === $snapshot ? null : hash( 'sha256', $snapshot );
+		$snapshot = $wpdb->get_var( $this->last_session_snapshot_query( $user_id ) ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- The snapshot helper prepares the query.
+		return is_string( $snapshot ) && '' !== $snapshot && empty( $wpdb->last_error ) ? $snapshot : null;
 	}
 
 	/**
-	 * Delete a verified logout snapshot only while the claim and absence of
-	 * sessions still hold. Both checks are part of the deletion so a stalled
-	 * request cannot delete credentials after its lock has been replaced.
+	 * Compute the same bounded credential fingerprint for the snapshot and the
+	 * guarded delete. Refuse duplicate keys, live or stale session rows, and
+	 * incomplete fingerprints (including a truncated GROUP_CONCAT).
+	 *
+	 * @param int $user_id The WordPress user ID.
+	 * @return string Prepared snapshot query.
+	 */
+	private function last_session_snapshot_query( int $user_id ): string {
+		global $wpdb;
+		$args = array_merge( array( $user_id ), self::TOKEN_META_KEYS );
+		return $wpdb->prepare( // phpcs:ignore WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- The argument array includes the five token keys.
+			"SELECT GROUP_CONCAT(SHA2(CONCAT(umeta_id, ':', meta_key, ':', meta_value), 256)
+					ORDER BY umeta_id SEPARATOR '') AS fingerprint, user_id
+			FROM {$wpdb->usermeta}
+			WHERE user_id = %d AND meta_key IN ('session_tokens', %s, %s, %s, %s, %s)
+			GROUP BY user_id
+			HAVING COUNT(*) = COUNT(DISTINCT meta_key) AND SUM(meta_key = 'session_tokens') = 0
+				AND OCTET_LENGTH(fingerprint) = COUNT(*) * 64",
+			$args
+		);
+	}
+
+	/**
+	 * Delete only if the complete snapshot still matches, the claim is still
+	 * owned, and no WordPress session row exists. Lock the rows in the snapshot
+	 * subquery so credential writers cannot interleave with the comparison.
 	 *
 	 * @param int    $user_id  The WordPress user ID.
 	 * @param string $lock_key Session lock option name.
 	 * @param string $owner    Verified session lock owner.
+	 * @param string $snapshot Original credential fingerprint.
 	 */
-	public function clear_last_session_tokens( int $user_id, string $lock_key, string $owner ): void {
+	public function clear_last_session_tokens( int $user_id, string $lock_key, string $owner, string $snapshot ): void {
 		global $wpdb;
-		$args    = array_merge( array( $lock_key, $owner, $user_id ), self::TOKEN_META_KEYS );
+		$observed = $this->last_session_snapshot_query( $user_id );
+		$args     = array_merge( array( $snapshot, $lock_key, $owner, $user_id ), self::TOKEN_META_KEYS );
+		// phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- The snapshot helper prepares the interpolated subquery.
 		$deleted = $wpdb->query(
 			$wpdb->prepare( // phpcs:ignore WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- The argument array includes the five token keys.
 				"DELETE credentials FROM {$wpdb->usermeta} AS credentials
+				INNER JOIN ({$observed} FOR UPDATE) AS observed
+					ON observed.user_id = credentials.user_id AND BINARY observed.fingerprint = %s
 				INNER JOIN {$wpdb->options} AS claim ON claim.option_name = %s AND BINARY claim.option_value = %s
 				LEFT JOIN {$wpdb->usermeta} AS sessions
 					ON sessions.user_id = credentials.user_id AND sessions.meta_key = 'session_tokens'
@@ -356,6 +369,7 @@ class OIDC_Token_Manager {
 				$args
 			)
 		);
+		// phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 		if ( false === $deleted ) {
 			error_log( '[Secure OIDC Login] Logout cleanup retry failed' );
 		}

@@ -27,6 +27,15 @@ use WP_Session_Tokens;
 /**
  * @covers Secure_OIDC_Login::handle_logout
  * @covers Secure_OIDC_Login::maybe_refresh_tokens
+ * @covers OIDC_Token_Manager::get_last_session_snapshot
+ * @covers OIDC_Token_Manager::last_session_snapshot_query
+ * @covers OIDC_Token_Manager::clear_last_session_tokens
+ * @covers OIDC_Token_Refresh::acquire_session_lock
+ * @covers OIDC_Token_Refresh::acquire_logout_session_lock
+ * @covers OIDC_Token_Refresh::defer_logout_cleanup
+ * @covers OIDC_Token_Refresh::register_deferred_session_work
+ * @covers OIDC_Token_Refresh::run_deferred_session_work
+ * @covers OIDC_Token_Refresh::retry_logout_cleanup
  */
 class OIDCSessionLogoutTest extends OIDCTestCase
 {
@@ -538,7 +547,8 @@ class OIDCSessionLogoutTest extends OIDCTestCase
             'active session before retry' => ['other session', 2, false],
             'session row missed by the cache' => ['stored session', 2, false],
             'initial snapshot unavailable' => ['no initial snapshot', 1, false],
-            'retry snapshot unavailable' => ['no retry snapshot', 2, false],
+            'database cannot verify user metadata' => ['unsupported metadata', 1, false],
+            'delete query fails after recovery' => ['delete failure', 2, false],
             'response cannot finish' => ['handoff failed', 1, false],
         ];
     }
@@ -555,12 +565,12 @@ class OIDCSessionLogoutTest extends OIDCTestCase
         $shutdown = [];
         $claims = 0;
         fseek($this->errorLog, 0, SEEK_END);
-        Functions\when('fastcgi_finish_request')->alias(function () use ($scenario, &$finished) {
+        $finishFunction = 'recovered' === $scenario ? 'litespeed_finish_request' : 'fastcgi_finish_request';
+        Functions\when($finishFunction)->alias(function () use ($scenario, &$finished) {
             $this->assertNotEmpty($this->meta[42], 'The response must finish before credential deletion.');
             $finished = 'handoff failed' !== $scenario;
             return $finished;
         });
-        Functions\when('wp_json_encode')->alias(static fn($data) => json_encode($data));
         Functions\when('add_action')->alias(static function ($hook, $callback) use (&$shutdown) {
             if ('shutdown' === $hook) {
                 $shutdown[] = $callback;
@@ -568,8 +578,9 @@ class OIDCSessionLogoutTest extends OIDCTestCase
             return true;
         });
 
+        $snapshot = fn() => hash('sha256', json_encode($this->meta[42], JSON_THROW_ON_ERROR));
         $GLOBALS['wpdb'] = new class(
-            function (string $query) use ($scenario, &$claims, &$finished): int|false {
+            function (string $query, array $arguments) use ($scenario, $snapshot, &$claims, &$finished): int|false {
                 if (str_starts_with($query, 'INSERT')) {
                     if (1 === ++$claims) {
                         return false;
@@ -585,24 +596,20 @@ class OIDCSessionLogoutTest extends OIDCTestCase
                     return 0;
                 }
                 if (str_starts_with($query, 'DELETE credentials')) {
+                    if ('delete failure' === $scenario) {
+                        return false;
+                    }
+                    if ('stored session' === $scenario || $arguments[0][0] !== $snapshot()) {
+                        return 0;
+                    }
                     $deleted = count($this->meta[42]);
                     $this->meta[42] = [];
                     return $deleted;
                 }
                 return 1;
             },
-            function () use ($scenario, &$finished): array {
-                if ('no initial snapshot' === $scenario || ($finished && 'no retry snapshot' === $scenario)) {
-                    return [];
-                }
-                $rows = [];
-                foreach ($this->meta[42] as $key => $value) {
-                    $rows[] = (object) ['umeta_id' => count($rows) + 1, 'meta_key' => $key, 'meta_value' => $value];
-                }
-                if ($finished && 'stored session' === $scenario) {
-                    $rows[] = (object) ['umeta_id' => count($rows) + 1, 'meta_key' => 'session_tokens', 'meta_value' => 'session'];
-                }
-                return $rows;
+            function () use ($scenario, $snapshot): ?string {
+                return 'no initial snapshot' === $scenario ? null : $snapshot();
             }
         ) extends \wpdb {
             private bool $suppressed = false;
@@ -620,14 +627,17 @@ class OIDCSessionLogoutTest extends OIDCTestCase
 
             public function query($query)
             {
-                return ($this->execute)($query);
+                return ($this->execute)($query, $this->last_args);
             }
 
-            public function get_results($query): array
+            public function get_var($query): ?string
             {
                 return ($this->read)();
             }
         };
+        if ('unsupported metadata' === $scenario) {
+            $GLOBALS['wpdb']->usermeta = '';
+        }
 
         $before = $this->meta[42];
         $this->plugin->handle_logout(42);
@@ -647,9 +657,14 @@ class OIDCSessionLogoutTest extends OIDCTestCase
 
         $this->assertSame($expectedClaims, $claims);
         $this->assertSame($clearsTokens ? [] : $before, $this->meta[42]);
+        $log = stream_get_contents($this->errorLog);
         $this->assertSame(
             'unavailable' === $scenario ? 2 : 1,
-            substr_count(stream_get_contents($this->errorLog), '[Secure OIDC Login] Session lock insert failed')
+            substr_count($log, '[Secure OIDC Login] Session lock insert failed')
+        );
+        $this->assertSame(
+            'delete failure' === $scenario ? 1 : 0,
+            substr_count($log, '[Secure OIDC Login] Logout cleanup retry failed')
         );
     }
 

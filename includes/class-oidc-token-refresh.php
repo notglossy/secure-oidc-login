@@ -408,9 +408,9 @@ class OIDC_Token_Refresh {
 			}
 
 			try {
-				if ( ! WP_Session_Tokens::get_instance( $user_id )->get_all()
-					&& $snapshot === $this->token_manager->get_last_session_snapshot( $user_id ) ) {
-					$this->token_manager->clear_last_session_tokens( $user_id, self::REFRESH_LOCK_PREFIX . $user_id, $owner );
+				$sessions = WP_Session_Tokens::get_instance( $user_id );
+				if ( get_class( $sessions ) === WP_User_Meta_Session_Tokens::class && ! $sessions->get_all() ) {
+					$this->token_manager->clear_last_session_tokens( $user_id, self::REFRESH_LOCK_PREFIX . $user_id, $owner, $snapshot );
 				}
 			} finally {
 				$this->release_session_lock( $user_id, $owner );
