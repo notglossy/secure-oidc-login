@@ -206,16 +206,16 @@ class OIDC_Client {
 		error_log( $log_message );
 
 		// Always return generic error to users to prevent information disclosure
-		return new WP_Error( 'oidc_error', $generic_message );
+		return new WP_Error( 'oidc_error', $generic_message, array( 'reason' => $reason_code ) );
 	}
 
 	/**
-	 * Extract an allowlisted OAuth error code from a decoded response.
+	 * Return an allowlisted OAuth error code string or 'unknown_error'.
 	 *
-	 * @param mixed $tokens Decoded JSON response.
+	 * @param mixed $error Candidate error code value.
 	 * @return string Allowlisted OAuth error code or 'unknown_error'.
 	 */
-	private function get_safe_oauth_error_code( $tokens ): string {
+	public static function get_safe_oauth_error_code( mixed $error ): string {
 		$allowed = array(
 			'invalid_request',
 			'unauthorized_client',
@@ -229,9 +229,20 @@ class OIDC_Client {
 			'unsupported_grant_type',
 			'invalid_token',
 			'insufficient_scope',
+			'login_required',
+			'interaction_required',
+			'consent_required',
+			'account_selection_required',
+			'invalid_request_uri',
+			'invalid_request_object',
+			'invalid_client_metadata',
+			'request_not_supported',
+			'request_uri_not_supported',
+			'registration_not_supported',
 		);
-		if ( is_array( $tokens ) && isset( $tokens['error'] ) && is_string( $tokens['error'] ) && in_array( $tokens['error'], $allowed, true ) ) {
-			return $tokens['error'];
+
+		if ( is_string( $error ) && in_array( $error, $allowed, true ) ) {
+			return $error;
 		}
 
 		return 'unknown_error';
@@ -361,7 +372,7 @@ class OIDC_Client {
 		// Check if we recieved OK from server
 		if ( 200 !== $status_code ) {
 			// Log only status and an allowlisted OAuth error code, never provider descriptions.
-			$oauth_code = $this->get_safe_oauth_error_code( $tokens );
+			$oauth_code = self::get_safe_oauth_error_code( is_array( $tokens ) ? ( $tokens['error'] ?? null ) : null );
 			error_log( sprintf( 'OIDC Error [token_exchange]: %s (HTTP status: %d)', $oauth_code, $status_code ) );
 			return new WP_Error( 'oidc_error', __( 'Authentication failed. Please try again.', 'secure-oidc-login' ) );
 		}
@@ -409,14 +420,14 @@ class OIDC_Client {
 
 		// Verify required 'sub' claim is present (OIDC Core spec 2.2)
 		if ( empty( $claims['sub'] ) ) {
-			return new WP_Error( 'oidc_error', __( 'Missing required sub claim in ID token.', 'secure-oidc-login' ) );
+			return new WP_Error( 'oidc_error', __( 'Missing required sub claim in ID token.', 'secure-oidc-login' ), array( 'reason' => 'missing_subject' ) );
 		}
 
 		// iat and exp are REQUIRED claims in ID tokens (OIDC Core Section 2); the JWT
 		// library only enforces them when present, so require them explicitly. Without
 		// this check a token without exp would never expire.
 		if ( ! isset( $claims['iat'] ) || ! isset( $claims['exp'] ) ) {
-			return new WP_Error( 'oidc_error', __( 'ID token is missing required iat or exp claim.', 'secure-oidc-login' ) );
+			return new WP_Error( 'oidc_error', __( 'ID token is missing required iat or exp claim.', 'secure-oidc-login' ), array( 'reason' => 'missing_timestamps' ) );
 		}
 
 		// Verify the token was issued by the expected IdP (OIDC Core spec 3.1.3.7)
@@ -431,25 +442,28 @@ class OIDC_Client {
 		}
 
 		// Verify the 'iss' claim matches the expected issuer (OIDC Core Section 3.1.3.7, step 2).
-		if ( ! isset( $claims['iss'] ) || $claims['iss'] !== $issuer ) {
-			return new WP_Error( 'oidc_error', __( 'Invalid token issuer.', 'secure-oidc-login' ) );
+		if ( ! isset( $claims['iss'] ) ) {
+			return new WP_Error( 'oidc_error', __( 'Invalid token issuer.', 'secure-oidc-login' ), array( 'reason' => 'missing_issuer' ) );
+		}
+		if ( $claims['iss'] !== $issuer ) {
+			return new WP_Error( 'oidc_error', __( 'Invalid token issuer.', 'secure-oidc-login' ), array( 'reason' => 'invalid_issuer' ) );
 		}
 
 		// Verify the token was issued for this client (OIDC Core Section 3.1.3.7, steps 3-4).
 		$client_id = $this->get_setting( 'client_id' );
 		$aud       = is_array( $claims['aud'] ) ? $claims['aud'] : array( $claims['aud'] );
 		if ( ! in_array( $client_id, $aud, true ) ) {
-			return new WP_Error( 'oidc_error', __( 'Invalid token audience.', 'secure-oidc-login' ) );
+			return new WP_Error( 'oidc_error', __( 'Invalid token audience.', 'secure-oidc-login' ), array( 'reason' => 'invalid_audience' ) );
 		}
 
 		// If multiple audiences, the azp claim MUST be present (OIDC Core spec 3.1.3.7, step 5).
 		if ( count( $aud ) > 1 && empty( $claims['azp'] ) ) {
-			return new WP_Error( 'oidc_error', __( 'Invalid or missing azp claim for multi-audience token.', 'secure-oidc-login' ) );
+			return new WP_Error( 'oidc_error', __( 'Invalid or missing azp claim for multi-audience token.', 'secure-oidc-login' ), array( 'reason' => 'invalid_azp' ) );
 		}
 
 		// If the azp claim is present, it MUST match client_id (OIDC Core spec 3.1.3.7, step 6).
 		if ( isset( $claims['azp'] ) && $claims['azp'] !== $client_id ) {
-			return new WP_Error( 'oidc_error', __( 'Invalid azp claim.', 'secure-oidc-login' ) );
+			return new WP_Error( 'oidc_error', __( 'Invalid azp claim.', 'secure-oidc-login' ), array( 'reason' => 'invalid_azp' ) );
 		}
 
 		// Validate nonce to prevent replay attacks (OIDC Core spec 3.1.3.7)
@@ -836,18 +850,18 @@ class OIDC_Client {
 		// Split JWT into its three dot-separated components: header, payload, and signature.
 		$tks = explode( '.', $jwt );
 		if ( count( $tks ) !== 3 ) {
-			return new WP_Error( 'oidc_error', __( 'Invalid JWT format.', 'secure-oidc-login' ) );
+			return new WP_Error( 'oidc_error', __( 'Invalid JWT format.', 'secure-oidc-login' ), array( 'reason' => 'invalid_jwt' ) );
 		}
 
 		$header = json_decode( JWT::urlsafeB64Decode( $tks[0] ), true );
 		if ( ! is_array( $header ) ) {
-			return new WP_Error( 'oidc_error', __( 'Invalid JWT header.', 'secure-oidc-login' ) );
+			return new WP_Error( 'oidc_error', __( 'Invalid JWT header.', 'secure-oidc-login' ), array( 'reason' => 'invalid_header' ) );
 		}
 
 		// A key ID is required so key selection is explicit and unknown-key
 		// refreshes can be bounded without trying every cached key.
 		if ( ! isset( $header['kid'] ) || ! is_string( $header['kid'] ) || '' === $header['kid'] ) {
-			return new WP_Error( 'oidc_error', __( 'JWT is missing the required kid header.', 'secure-oidc-login' ) );
+			return new WP_Error( 'oidc_error', __( 'JWT is missing the required kid header.', 'secure-oidc-login' ), array( 'reason' => 'missing_kid' ) );
 		}
 		$kid = $header['kid'];
 
@@ -858,7 +872,7 @@ class OIDC_Client {
 		// This blocks symmetric algorithms (HS256/384/512), 'none', and any other unexpected values.
 		// First check: must be in the hardcoded safe asymmetric algorithm list.
 		if ( ! in_array( $alg, self::ALLOWED_JWT_ALGORITHMS, true ) ) {
-			return new WP_Error( 'oidc_error', __( 'Unsupported JWT signing algorithm.', 'secure-oidc-login' ) );
+			return new WP_Error( 'oidc_error', __( 'Unsupported JWT signing algorithm.', 'secure-oidc-login' ), array( 'reason' => 'unsupported_algorithm' ) );
 		}
 
 		// Second check: if the IdP declared id_token_signing_alg_values_supported during
@@ -873,7 +887,7 @@ class OIDC_Client {
 		}
 
 		if ( ! empty( $idp_algorithms ) && ! in_array( $alg, $idp_algorithms, true ) ) {
-			return new WP_Error( 'oidc_error', __( 'JWT algorithm not supported by the identity provider.', 'secure-oidc-login' ) );
+			return new WP_Error( 'oidc_error', __( 'JWT algorithm not supported by the identity provider.', 'secure-oidc-login' ), array( 'reason' => 'unsupported_algorithm' ) );
 		}
 
 		$cache_hit = false;
@@ -897,7 +911,7 @@ class OIDC_Client {
 			}
 
 			if ( empty( $matching_keys ) ) {
-				$jwks = $this->refresh_jwks_for_token( $retry, __( 'JWT key ID is not present in the JWKS.', 'secure-oidc-login' ) );
+				$jwks = $this->refresh_jwks_for_token( $retry, __( 'JWT key ID is not present in the JWKS.', 'secure-oidc-login' ), 'unknown_kid' );
 				if ( is_wp_error( $jwks ) ) {
 					return $jwks;
 				}
@@ -933,17 +947,17 @@ class OIDC_Client {
 			} catch ( \Firebase\JWT\SignatureInvalidException $e ) {
 				// A known key can still have rotated under the same ID. Retry its
 				// signature once with fresh keys, subject to the shared cooldown.
-				$jwks = $this->refresh_jwks_for_token( $retry, __( 'ID token signature verification failed.', 'secure-oidc-login' ) );
+				$jwks = $this->refresh_jwks_for_token( $retry, __( 'ID token signature verification failed.', 'secure-oidc-login' ), 'invalid_signature' );
 				if ( is_wp_error( $jwks ) ) {
 					return $jwks;
 				}
 				$retry = false;
 
 			} catch ( \Firebase\JWT\ExpiredException $e ) {
-				return new WP_Error( 'oidc_error', __( 'ID token has expired.', 'secure-oidc-login' ) );
+				return new WP_Error( 'oidc_error', __( 'ID token has expired.', 'secure-oidc-login' ), array( 'reason' => 'token_expired' ) );
 
 			} catch ( \Firebase\JWT\BeforeValidException $e ) {
-				return new WP_Error( 'oidc_error', __( 'ID token not yet valid.', 'secure-oidc-login' ) );
+				return new WP_Error( 'oidc_error', __( 'ID token not yet valid.', 'secure-oidc-login' ), array( 'reason' => 'token_not_yet_valid' ) );
 
 			} catch ( \Exception $e ) {
 				return $this->handle_error(
@@ -960,15 +974,16 @@ class OIDC_Client {
 	 *
 	 * @param bool   $retry         Whether this token can still trigger a refresh.
 	 * @param string $token_message Error message for a confirmed invalid token.
+	 * @param string $reason_code   Fixed internal reason code for diagnostics.
 	 * @return array<string, mixed>|WP_Error Fresh keys or the verification error.
 	 */
-	private function refresh_jwks_for_token( bool $retry, string $token_message ): array|WP_Error {
+	private function refresh_jwks_for_token( bool $retry, string $token_message, string $reason_code ): array|WP_Error {
 		if ( $retry ) {
 			// Cached keys cannot rule out rotation when the shared slot is busy.
 			return $this->get_jwks( true );
 		}
 
-		return new WP_Error( 'oidc_error', $token_message );
+		return new WP_Error( 'oidc_error', $token_message, array( 'reason' => $reason_code ) );
 	}
 
 	/**
@@ -1397,7 +1412,7 @@ class OIDC_Client {
 				return new WP_Error( 'invalid_grant', __( 'Session refresh failed. Please log in again.', 'secure-oidc-login' ) );
 			}
 
-			$oauth_code = $this->get_safe_oauth_error_code( $tokens );
+			$oauth_code = self::get_safe_oauth_error_code( is_array( $tokens ) ? ( $tokens['error'] ?? null ) : null );
 			error_log( sprintf( 'OIDC Error [token_refresh]: %s (HTTP status: %d)', $oauth_code, $status_code ) );
 			return new WP_Error( 'oidc_error', __( 'Session refresh failed. Please log in again.', 'secure-oidc-login' ) );
 		}

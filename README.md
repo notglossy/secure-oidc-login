@@ -557,7 +557,7 @@ This does not sign the user out. To do that as well, run `wp user session destro
 - Client secrets are stored in the WordPress database (consider using environment variables for sensitive deployments)
 - Environment variables can be used to keep credentials out of the database entirely
 - **Rate limiting** applies to login starts, browser-bound callbacks and discovery, not valid back-channel logouts
-- Sign-in redirects are sent with `Cache-Control: no-store` so browsers and proxies do not cache them, and diagnostic logs for failed sign-ins record only limited details
+- Sign-in redirects are sent with `Cache-Control: no-store` so browsers and proxies do not cache them, and diagnostic logs for failed sign-ins record only fixed reason codes (never tokens, claim values or personal data)
 - **SSRF protection** via `wp_safe_remote_get/post` blocks requests to internal IPs and non-standard ports
 - For intranet identity providers, use the `http_request_host_is_external` WordPress filter
 - **Object-cache note:** rate limiting uses transients, which a persistent object cache (memcached, some Redis configs) may evict under memory pressure before their expiry. On cache-backed sites, rate limiting is best-effort — signature verification, nonce binding, and PKCE do not depend on it. The back-channel logout jti replay cache is stored as database options and is not affected by cache eviction.
@@ -570,7 +570,7 @@ This does not sign the user out. To do that as well, run `wp user session destro
 
 2. **"Token exchange failed"**: Verify your client ID and secret are correct, and that the callback URL matches exactly what's configured in your IdP.
 
-3. **"User does not exist"**: Enable "Create Users" in the plugin settings, or manually create the user in WordPress first.
+3. **Account not found with automatic creation disabled**: When no linked WordPress account matches and "Create Users" is disabled, sign-in fails with the generic message "Sign-in failed while creating or updating your account" (`oidc_error=user_provisioning_failed`, logged with reason `creation_disabled`). Enable "Create Users" in the plugin settings, or manually create the user in WordPress first.
 
 4. **"Your email domain is not authorized"**: The user's email domain is not in the allowed list. Check the "Allowed Email Domains" setting or `SECURE_OIDC_ALLOWED_EMAIL_DOMAINS` environment variable. Wildcards like `*.example.com` can be used to allow all subdomains.
 
@@ -588,7 +588,7 @@ This does not sign the user out. To do that as well, run `wp user session destro
    }, 10, 2);
    ```
 
-8. **Clean error after returning from the identity provider**: The UserInfo or profile response contained invalid field types. Check that the provider returns profile claims (such as `email` or `name`) as strings. A UserInfo response with only a matching `sub` claim is accepted as long as the other sign-in requirements (such as email availability or an allowed email domain) are met.
+8. **Clean error after returning from the identity provider**: A malformed `email` claim or invalid UserInfo response was rejected. Only a malformed mapped `email` value is rejected among profile fields; other optional malformed profile values (such as a non-string `name`) are ignored. A malformed UserInfo response (including a non-object body or mismatched `sub`) is still rejected. Check that the provider returns `email` as a valid email string and UserInfo as a JSON object with a matching `sub`. A UserInfo response with only a matching `sub` claim is accepted as long as the other sign-in requirements (such as email availability or an allowed email domain) are met.
 
 ### Debug Mode
 
@@ -600,6 +600,19 @@ define('WP_DEBUG_LOG', true);
 ```
 
 Then check `/wp-content/debug.log` for OIDC-related messages.
+
+Failed sign-ins log a fixed line in the form `Sign-in error [general_code] reason=reason_code` (some early failures log only `Sign-in error [general_code]`). `general_code` is the coarse error category (such as `idp_error`, `token_validation_failed` or `user_provisioning_failed`); `reason_code` narrows down the cause:
+
+- `creation_disabled`: no linked account matched and "Create Users" is disabled.
+- `email_unverified`: Require Verified Email is enabled and the email is not verified.
+- `oidc_account_already_linked`: the resolved account is already linked to a different OIDC identity.
+- `oidc_invalid_claim`: a claim failed validation, such as a malformed mapped `email` value.
+- `token_expired`, `invalid_issuer`, `invalid_audience`, `missing_kid`: ID token expiry, issuer mismatch, audience mismatch, or a missing/empty JWT `kid` header.
+- `oidc_acr_missing` / `oidc_acr_mismatch` and `oidc_auth_time_missing` / `oidc_auth_time_exceeded`: the `acr` or `auth_time` requirements (such as Max Authentication Age) were not met.
+- Provider OAuth error codes returned by the identity provider, such as `login_required`, `invalid_scope` or `access_denied`, when allowlisted.
+- `unknown` or `unknown_error`: an unrecognised or unmapped cause; other allowlisted codes may also appear.
+
+Diagnostics are only logged after the callback's `state` and browser cookie binding have been validated, so unbound requests do not write sign-in error logs. Logs and redirects never include tokens, secrets, claim values, personal data, raw provider error descriptions or response bodies, and redirects use generic fixed messages with `Cache-Control: no-store`.
 
 ## Dependencies
 

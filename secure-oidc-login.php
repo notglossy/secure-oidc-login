@@ -868,8 +868,14 @@ class Secure_OIDC_Login {
 
 		// Check for errors returned by the IdP. Never log or reflect the provider's
 		// free-text error_description: it is attacker-influenceable and may carry PII.
-		if ( ! empty( $_GET['error'] ) ) {
-			$this->handle_error( 'idp_error' );
+		if ( array_key_exists( 'error', $_GET ) ) {
+			// Raw (unslashed) value is matched strictly against a fixed allowlist:
+			// sanitization could mutate invalid input into an allowlisted code.
+			$idp_reason = OIDC_Client::get_safe_oauth_error_code(
+				is_string( $_GET['error'] ) ? wp_unslash( $_GET['error'] ) // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Strict allowlist match only; never persisted or output.
+					: ''
+			);
+			$this->handle_error( 'idp_error', $idp_reason );
 			return;
 		}
 
@@ -912,7 +918,7 @@ class Secure_OIDC_Login {
 		$id_token_claims = $this->client->validate_id_token( $tokens['id_token'], $nonce, $code, $tokens['access_token'] );
 
 		if ( is_wp_error( $id_token_claims ) ) {
-			$this->handle_error( 'token_validation_failed' );
+			$this->handle_error( 'token_validation_failed', $this->get_stage_error_reason( $id_token_claims, 'token' ) );
 			return;
 		}
 
@@ -923,7 +929,7 @@ class Secure_OIDC_Login {
 		$acr_result = $this->client->validate_acr_claim( $id_token_claims, $options );
 
 		if ( is_wp_error( $acr_result ) ) {
-			$this->handle_error( 'acr_failed' );
+			$this->handle_error( 'acr_failed', $this->get_stage_error_reason( $acr_result, 'acr' ) );
 			return;
 		}
 
@@ -931,7 +937,7 @@ class Secure_OIDC_Login {
 		$auth_time_result = $this->client->validate_auth_time( $id_token_claims, $options );
 
 		if ( is_wp_error( $auth_time_result ) ) {
-			$this->handle_error( 'auth_time_failed' );
+			$this->handle_error( 'auth_time_failed', $this->get_stage_error_reason( $auth_time_result, 'auth_time' ) );
 			return;
 		}
 
@@ -947,7 +953,7 @@ class Secure_OIDC_Login {
 		$user = $this->user_handler->get_or_create_user( $id_token_claims, $userinfo );
 
 		if ( is_wp_error( $user ) ) {
-			$this->handle_error( 'user_provisioning_failed' );
+			$this->handle_error( 'user_provisioning_failed', $this->get_stage_error_reason( $user, 'user' ) );
 			return;
 		}
 
@@ -1462,18 +1468,85 @@ class Secure_OIDC_Login {
 	}
 
 	/**
+	 * Resolve a fixed, log-only diagnostic reason for a callback stage failure.
+	 *
+	 * Specific WP_Error codes map to themselves; generic 'oidc_error' results use
+	 * data['reason'] only when it is a string on the stage's fixed allowlist.
+	 *
+	 * @param WP_Error $error Stage failure.
+	 * @param string   $stage One of 'token', 'acr', 'auth_time', 'user'.
+	 * @return string Allowlisted reason code, or 'unknown'.
+	 */
+	private function get_stage_error_reason( WP_Error $error, string $stage ): string {
+		$code_allowlists   = array(
+			'token'     => array( 'missing_nonce', 'invalid_nonce', 'invalid_c_hash', 'invalid_at_hash', 'jwks_fetch' ),
+			'acr'       => array( 'oidc_acr_missing', 'oidc_acr_mismatch' ),
+			'auth_time' => array( 'oidc_auth_time_missing', 'oidc_auth_time_exceeded' ),
+			'user'      => array(
+				'oidc_account_already_linked',
+				'oidc_invalid_claim',
+				'oidc_domain_not_allowed',
+				'oidc_sub_mismatch',
+				'oidc_email_mismatch',
+				'oidc_metadata_storage_failed',
+				'oidc_user_retrieval_failed',
+			),
+		);
+		$reason_allowlists = array(
+			'token' => array(
+				'token_expired',
+				'invalid_issuer',
+				'invalid_audience',
+				'missing_kid',
+				'missing_subject',
+				'missing_timestamps',
+				'missing_issuer',
+				'invalid_azp',
+				'invalid_jwt',
+				'invalid_header',
+				'unsupported_algorithm',
+				'unknown_kid',
+				'invalid_signature',
+				'token_not_yet_valid',
+				'decode_error',
+			),
+			'user'  => array( 'creation_disabled', 'email_unverified', 'missing_email', 'invalid_email', 'missing_subject' ),
+		);
+
+		$code = $error->get_error_code();
+		if ( isset( $code_allowlists[ $stage ] ) && in_array( $code, $code_allowlists[ $stage ], true ) ) {
+			return $code;
+		}
+
+		if ( 'oidc_error' === $code && isset( $reason_allowlists[ $stage ] ) ) {
+			$data = $error->get_error_data();
+			if ( is_array( $data ) && isset( $data['reason'] ) && is_string( $data['reason'] )
+				&& in_array( $data['reason'], $reason_allowlists[ $stage ], true ) ) {
+				return $data['reason'];
+			}
+		}
+
+		return 'unknown';
+	}
+
+	/**
 	 * Redirect to login page with an OIDC error code.
 	 *
 	 * SECURITY: Only controlled error codes travel through the redirect URL (mapped
-	 * to fixed messages by display_login_errors()) and appear in server logs.
+	 * to fixed messages by display_login_errors()). The optional reason is a fixed
+	 * allowlisted diagnostic logged server-side only — never placed in the URL.
 	 * IdP error descriptions, issuer values and WP_Error messages can contain
-	 * attacker-controlled text or personal data and are deliberately never logged
-	 * here; the fixed error code itself is the diagnostic.
+	 * attacker-controlled text or personal data and are deliberately never logged.
 	 *
-	 * @param string $code Error code mapped by get_error_message().
+	 * @param string      $code   Error code mapped by get_error_message().
+	 * @param string|null $reason Optional fixed diagnostic reason (log only).
 	 */
-	private function handle_error( string $code ): void {
-		error_log( sprintf( '[Secure OIDC Login] Sign-in error [%s]', $code ) );
+	private function handle_error( string $code, ?string $reason = null ): void {
+		// Expected browser-state failures are unauthenticated noise; do not log them.
+		if ( ! in_array( $code, array( 'missing_state', 'invalid_state', 'state_binding_failed' ), true ) ) {
+			$safe_reason = $reason ?? 'unknown'; // Reason is already strictly allowlisted by callers.
+			error_log( sprintf( '[Secure OIDC Login] Sign-in error [%s] reason=%s', $code, $safe_reason ) );
+		}
 
 		$login_url = wp_login_url();
 		$login_url = add_query_arg( 'oidc_error', rawurlencode( $code ), $login_url );

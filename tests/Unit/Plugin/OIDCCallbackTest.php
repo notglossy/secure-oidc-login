@@ -133,6 +133,8 @@ class OIDCCallbackTest extends OIDCTestCase
             $this->assertRedirectError('state_binding_failed');
         }
 
+        $this->assertSame('', $this->readErrorLog(), 'Unbound and missing/invalid state rejections must not be logged.');
+
         $this->startFlow(12);
         $this->assertRedirectError('token_exchange_failed');
     }
@@ -331,7 +333,7 @@ class OIDCCallbackTest extends OIDCTestCase
         $this->assertNoStoreBeforeRedirect();
 
         $log = $this->readErrorLog();
-        $this->assertStringContainsString('[Secure OIDC Login] Sign-in error [' . $expectedError . ']', $log);
+        $this->assertStringContainsString('[Secure OIDC Login] Sign-in error [' . $expectedError . '] reason=', $log);
         $this->assertStringNotContainsString(']: ', $log, 'Log entries must carry only the controlled code, not free-text context.');
         foreach (['alice.personal@example.com', 'hunter2secret', 'forged-log-line', 'issuer-'] as $sensitive) {
             $this->assertStringNotContainsString($sensitive, $log);
@@ -356,7 +358,7 @@ class OIDCCallbackTest extends OIDCTestCase
         $this->assertNoStoreBeforeRedirect();
 
         $log = $this->readErrorLog();
-        $this->assertStringContainsString('Sign-in error [idp_error]', $log);
+        $this->assertStringContainsString('Sign-in error [idp_error] reason=access_denied', $log);
         $this->assertStringNotContainsString('private-idp-detail', $log);
         $this->assertStringNotContainsString('alice.personal@example.com', $log);
     }
@@ -373,11 +375,143 @@ class OIDCCallbackTest extends OIDCTestCase
         (new ReflectionClass($this->plugin))->getProperty('user_handler')->setValue($this->plugin, $userHandler);
 
         $this->assertRedirectError('user_provisioning_failed');
+        $this->assertNoStoreBeforeRedirect();
 
         $log = $this->readErrorLog();
-        $this->assertStringContainsString('Sign-in error [user_provisioning_failed]', $log);
+        $this->assertSame(
+            '[Secure OIDC Login] Sign-in error [user_provisioning_failed] reason=unknown',
+            $this->stripPhpLogTimestamp($log)
+        );
         $this->assertStringNotContainsString('personal.user@provisioning.example', $log);
         $this->assertStringNotContainsString('private-trace-id', $log);
+    }
+
+    public static function callbackStageReasonProvider(): array
+    {
+        $sensitiveData = static fn(mixed $reason): array => ['reason' => $reason];
+
+        return [
+            'token expired' => ['token_validation_failed', 'oidc_error', $sensitiveData('token_expired'), 'token_expired'],
+            'invalid issuer' => ['token_validation_failed', 'oidc_error', $sensitiveData('invalid_issuer'), 'invalid_issuer'],
+            'invalid audience' => ['token_validation_failed', 'oidc_error', $sensitiveData('invalid_audience'), 'invalid_audience'],
+            'missing kid' => ['token_validation_failed', 'oidc_error', $sensitiveData('missing_kid'), 'missing_kid'],
+            'token specific code' => ['token_validation_failed', 'missing_nonce', '', 'missing_nonce'],
+            'token unlisted reason' => ['token_validation_failed', 'oidc_error', $sensitiveData('token_expired_extra'), 'unknown'],
+            'token non-array data' => ['token_validation_failed', 'oidc_error', 'token_expired', 'unknown'],
+            'token non-string reason' => ['token_validation_failed', 'oidc_error', $sensitiveData(['token_expired']), 'unknown'],
+            'token missing reason key' => ['token_validation_failed', 'oidc_error', [], 'unknown'],
+            'token arbitrary WP_Error code' => ['token_validation_failed', 'invalid_grant', $sensitiveData('token_expired'), 'unknown'],
+            'creation disabled' => ['user_provisioning_failed', 'oidc_error', $sensitiveData('creation_disabled'), 'creation_disabled'],
+            'email unverified' => ['user_provisioning_failed', 'oidc_error', $sensitiveData('email_unverified'), 'email_unverified'],
+            'account already linked' => ['user_provisioning_failed', 'oidc_account_already_linked', '', 'oidc_account_already_linked'],
+            'invalid claim' => ['user_provisioning_failed', 'oidc_invalid_claim', '', 'oidc_invalid_claim'],
+            'user unlisted reason' => ['user_provisioning_failed', 'oidc_error', $sensitiveData('personal.user@example.com'), 'unknown'],
+            'user malformed data' => ['user_provisioning_failed', 'oidc_error', ['reason' => 42], 'unknown'],
+            'acr missing' => ['acr_failed', 'oidc_acr_missing', '', 'oidc_acr_missing'],
+            'acr mismatch' => ['acr_failed', 'oidc_acr_mismatch', '', 'oidc_acr_mismatch'],
+            'auth time missing' => ['auth_time_failed', 'oidc_auth_time_missing', '', 'oidc_auth_time_missing'],
+            'auth time exceeded' => ['auth_time_failed', 'oidc_auth_time_exceeded', '', 'oidc_auth_time_exceeded'],
+            'acr arbitrary code' => ['acr_failed', 'acr_failed', $sensitiveData('oidc_acr_missing'), 'unknown'],
+            'auth time malformed data' => ['auth_time_failed', 'oidc_error', 'oidc_auth_time_missing', 'unknown'],
+        ];
+    }
+
+    #[DataProvider('callbackStageReasonProvider')]
+    public function testStageErrorsLogAllowlistedReasonWithoutSensitiveData(
+        string $stage,
+        string $errorCode,
+        mixed $errorData,
+        string $expectedReason
+    ): void {
+        $this->startFlow(1);
+        $this->stubStageFailure($stage, new WP_Error(
+            $errorCode,
+            'Rejected alice.personal@example.com token=hunter2secret',
+            $errorData
+        ));
+
+        $this->assertRedirectError($stage);
+        $this->assertNoStoreBeforeRedirect();
+
+        $log = $this->stripPhpLogTimestamp($this->readErrorLog());
+        $this->assertSame("[Secure OIDC Login] Sign-in error [$stage] reason=$expectedReason", $log);
+        $this->assertStringNotContainsString('alice.personal@example.com', $log);
+        $this->assertStringNotContainsString('hunter2secret', $log);
+    }
+
+    public static function idpErrorReasonProvider(): array
+    {
+        return [
+            'access denied' => ['access_denied', 'access_denied'],
+            'invalid scope' => ['invalid_scope', 'invalid_scope'],
+            'login required' => ['login_required', 'login_required'],
+            'consent required' => ['consent_required', 'consent_required'],
+            'interaction required' => ['interaction_required', 'interaction_required'],
+            'account selection required' => ['account_selection_required', 'account_selection_required'],
+            'unlisted code' => ['unlisted_alice.personal@example.com', 'unknown_error'],
+            'array code' => [['access_denied'], 'unknown_error'],
+            'empty array code' => [[], 'unknown_error'],
+            'empty string code' => ['', 'unknown_error'],
+        ];
+    }
+
+    #[DataProvider('idpErrorReasonProvider')]
+    public function testIdpErrorLogsOnlyAllowlistedOauthCode(mixed $providerError, string $expectedReason): void
+    {
+        $this->startFlow(1);
+        $_GET = [
+            'state' => 'state-1',
+            'code' => 'bad-code',
+            'error' => $providerError,
+            'error_description' => 'private-idp-detail alice.personal@example.com token=hunter2secret',
+        ];
+        Functions\when('get_option')->justReturn([]);
+
+        $client = $this->createMock(OIDC_Client::class);
+        $client->expects($this->never())->method('exchange_code');
+        (new ReflectionClass($this->plugin))->getProperty('client')->setValue($this->plugin, $client);
+
+        // Generic URL carries only the controlled stage code, never the reason or IdP text.
+        $this->assertRedirectError('idp_error');
+        $this->assertNoStoreBeforeRedirect();
+
+        $log = $this->stripPhpLogTimestamp($this->readErrorLog());
+        $this->assertSame("[Secure OIDC Login] Sign-in error [idp_error] reason=$expectedReason", $log);
+        foreach (['private-idp-detail', 'alice.personal@example.com', 'hunter2secret'] as $sensitive) {
+            $this->assertStringNotContainsString($sensitive, $log);
+        }
+        if ('unknown_error' === $expectedReason && is_string($providerError) && '' !== $providerError) {
+            $this->assertStringNotContainsString($providerError, $log);
+        }
+    }
+
+    private function stubStageFailure(string $stage, WP_Error $failure): void
+    {
+        $reflection = new ReflectionClass($this->plugin);
+        if ('user_provisioning_failed' === $stage) {
+            $this->stubSuccessfulProtocolMocksUntilUser();
+            $userHandler = $this->createMock(OIDC_User_Handler::class);
+            $userHandler->expects($this->once())->method('get_or_create_user')->willReturn($failure);
+            $reflection->getProperty('user_handler')->setValue($this->plugin, $userHandler);
+            return;
+        }
+
+        $client = $this->createMock(OIDC_Client::class);
+        $client->method('exchange_code')->willReturn([
+            'access_token' => 'access-token',
+            'id_token' => 'id-token',
+            'expires_in' => 3600,
+        ]);
+        $client->method('validate_id_token')->willReturn(
+            'token_validation_failed' === $stage ? $failure : ['sub' => 'subject-1']
+        );
+        if ('acr_failed' === $stage) {
+            $client->expects($this->once())->method('validate_acr_claim')->willReturn($failure);
+        } elseif ('auth_time_failed' === $stage) {
+            $client->method('validate_acr_claim')->willReturn(true);
+            $client->expects($this->once())->method('validate_auth_time')->willReturn($failure);
+        }
+        $reflection->getProperty('client')->setValue($this->plugin, $client);
     }
 
     public function testNormalCallbackSuccessRedirectsToAdminWithoutErrorLog(): void
@@ -476,6 +610,16 @@ class OIDCCallbackTest extends OIDCTestCase
     {
         rewind($this->errorLog);
         return (string) stream_get_contents($this->errorLog);
+    }
+
+    private function stripPhpLogTimestamp(string $log): string
+    {
+        $log = trim($log);
+        return preg_replace(
+            '/^\[\d{2}-[A-Za-z]{3}-\d{4} \d{2}:\d{2}:\d{2} [^\]\r\n]+\] (?=\[Secure OIDC Login\])/',
+            '',
+            $log
+        ) ?? $log;
     }
 
     private function assertRedirectError(string $error): void

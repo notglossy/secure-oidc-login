@@ -569,6 +569,20 @@ class OIDCClientTest extends OIDCTestCase
                 'invalid_response (HTTP status: 200)',
                 [$secret],
             ],
+            'exchange login_required code' => [
+                'exchange',
+                ['body' => '{"error":"login_required","error_description":"' . $secret . '"}', 'response' => ['code' => 400]],
+                'application/json',
+                'login_required (HTTP status: 400)',
+                [$secret],
+            ],
+            'refresh interaction_required code' => [
+                'refresh',
+                ['body' => '{"error":"interaction_required","error_description":"' . $secret . '"}', 'response' => ['code' => 400]],
+                'application/json',
+                'interaction_required (HTTP status: 400)',
+                [$secret],
+            ],
         ];
     }
 
@@ -2403,6 +2417,7 @@ class OIDCClientTest extends OIDCTestCase
             $this->assertInstanceOf(WP_Error::class, $expired);
             $this->assertSame('oidc_error', $expired->get_error_code());
             $this->assertSame('ID token has expired.', $expired->get_error_message());
+            $this->assertSame(['reason' => 'token_expired'], $expired->get_error_data());
 
             $claims = ['sub' => 'test', 'iat' => $now, 'nbf' => $now + 3600, 'exp' => $now + 7200];
             $token = $this->signRs256Token($claims, $key['private_key'], 'time-key');
@@ -2411,6 +2426,7 @@ class OIDCClientTest extends OIDCTestCase
             $this->assertInstanceOf(WP_Error::class, $premature);
             $this->assertSame('oidc_error', $premature->get_error_code());
             $this->assertSame('ID token not yet valid.', $premature->get_error_message());
+            $this->assertSame(['reason' => 'token_not_yet_valid'], $premature->get_error_data());
         } finally {
             \Firebase\JWT\JWT::$timestamp = $previousTimestamp;
         }
@@ -2436,6 +2452,7 @@ class OIDCClientTest extends OIDCTestCase
         $this->assertInstanceOf(WP_Error::class, $result);
         $this->assertSame('oidc_error', $result->get_error_code());
         $this->assertSame('ID token signature verification failed.', $result->get_error_message());
+        $this->assertSame(['reason' => 'invalid_signature'], $result->get_error_data());
     }
 
     public function testUnusableMatchingJwkReturnsGenericDecodeError(): void
@@ -2449,6 +2466,7 @@ class OIDCClientTest extends OIDCTestCase
         $this->assertInstanceOf(WP_Error::class, $result);
         $this->assertSame('oidc_error', $result->get_error_code());
         $this->assertSame('Invalid authentication token. Please try again.', $result->get_error_message());
+        $this->assertSame(['reason' => 'decode_error'], $result->get_error_data());
     }
 
     /**
@@ -2714,6 +2732,7 @@ class OIDCClientTest extends OIDCTestCase
         $this->assertInstanceOf(WP_Error::class, $result);
         $this->assertSame('oidc_error', $result->get_error_code());
         $this->assertStringContainsString('key ID', $result->get_error_message());
+        $this->assertSame(['reason' => 'unknown_kid'], $result->get_error_data());
         $this->assertSame(1, $requests);
     }
 
@@ -4578,5 +4597,198 @@ class OIDCClientTest extends OIDCTestCase
 
         putenv('SECURE_OIDC_HTTP_TIMEOUT=soon');
         $this->assertSame(10, OIDC_Client::get_http_timeout());
+    }
+
+    /**
+     * @dataProvider allowlistedOauthCodeProvider
+     */
+    public function testGetSafeOauthErrorCodeReturnsAllowlistedCodes(string $code): void
+    {
+        $this->assertSame($code, OIDC_Client::get_safe_oauth_error_code($code));
+    }
+
+    public static function allowlistedOauthCodeProvider(): array
+    {
+        $codes = [
+            'invalid_request', 'unauthorized_client', 'access_denied', 'unsupported_response_type',
+            'invalid_scope', 'server_error', 'temporarily_unavailable', 'invalid_client', 'invalid_grant',
+            'unsupported_grant_type', 'invalid_token', 'insufficient_scope',
+            'login_required', 'interaction_required', 'consent_required', 'account_selection_required',
+            'invalid_request_uri', 'invalid_request_object', 'invalid_client_metadata',
+            'request_not_supported', 'request_uri_not_supported', 'registration_not_supported',
+        ];
+        return array_map(static fn(string $code): array => [$code], $codes);
+    }
+
+    /**
+     * @dataProvider unsafeOauthValueProvider
+     */
+    public function testGetSafeOauthErrorCodeFallsBackStrictly(mixed $value): void
+    {
+        $this->assertSame('unknown_error', OIDC_Client::get_safe_oauth_error_code($value));
+    }
+
+    public static function unsafeOauthValueProvider(): array
+    {
+        return [
+            'empty string' => [''],
+            'arbitrary string' => ['attacker-controlled-code'],
+            'case mismatch' => ['ACCESS_DENIED'],
+            'whitespace padded' => [' access_denied'],
+            'trailing newline' => ["access_denied\n"],
+            'array of codes' => [['access_denied']],
+            'associative error array' => [['error' => 'access_denied']],
+            'associative array with description' => [['error' => 'invalid_grant', 'error_description' => 'ignored']],
+            'nested error array' => [['error' => ['access_denied']]],
+            'non-string error field' => [['error' => 123]],
+            'unallowlisted error field' => [['error' => 'evil_code']],
+            'empty array' => [[]],
+            'null' => [null],
+            'true' => [true],
+            'false' => [false],
+            'integer' => [123],
+            'object' => [new \stdClass()],
+        ];
+    }
+
+    public function testRefreshTokenPreservesInvalidGrantCodeAndGenericMessage(): void
+    {
+        Functions\when('wp_safe_remote_post')->justReturn([
+            'body' => '{"error":"invalid_grant","error_description":"user deactivated"}',
+            'response' => ['code' => 400],
+        ]);
+        Functions\when('wp_remote_retrieve_header')->justReturn('application/json');
+
+        $result = $this->client->refresh_token('refresh-token-value');
+        $this->assertInstanceOf(WP_Error::class, $result);
+        $this->assertSame('invalid_grant', $result->get_error_code());
+        $this->assertSame('Session refresh failed. Please log in again.', $result->get_error_message());
+    }
+
+    /**
+     * @dataProvider idTokenClaimReasonProvider
+     */
+    public function testValidateIdTokenAttachesClaimFailureReasons(array $claims, string $expectedReason, string $expectedMessage): void
+    {
+        $client = $this->createClientWithStubbedJwt($claims);
+        $result = $client->validate_id_token('header.payload.signature');
+
+        $this->assertInstanceOf(WP_Error::class, $result);
+        $this->assertSame('oidc_error', $result->get_error_code());
+        $this->assertSame($expectedMessage, $result->get_error_message());
+        $this->assertSame(['reason' => $expectedReason], $result->get_error_data());
+    }
+
+    public static function idTokenClaimReasonProvider(): array
+    {
+        $base = ['sub' => 'user-123', 'iss' => 'https://idp.example.com', 'aud' => 'test-client-id'];
+        return [
+            'missing subject' => [
+                ['iss' => 'https://idp.example.com', 'aud' => 'test-client-id'],
+                'missing_subject',
+                'Missing required sub claim in ID token.',
+            ],
+            'empty subject' => [
+                array_merge($base, ['sub' => '']),
+                'missing_subject',
+                'Missing required sub claim in ID token.',
+            ],
+            'missing iat' => [
+                array_merge($base, ['iat' => null]),
+                'missing_timestamps',
+                'ID token is missing required iat or exp claim.',
+            ],
+            'missing exp' => [
+                array_merge($base, ['exp' => null]),
+                'missing_timestamps',
+                'ID token is missing required iat or exp claim.',
+            ],
+            'missing iss claim' => [
+                ['sub' => 'user-123', 'aud' => 'test-client-id'],
+                'missing_issuer',
+                'Invalid token issuer.',
+            ],
+            'mismatched issuer' => [
+                array_merge($base, ['iss' => 'https://evil.example.com']),
+                'invalid_issuer',
+                'Invalid token issuer.',
+            ],
+            'mismatched audience' => [
+                array_merge($base, ['aud' => 'other-client']),
+                'invalid_audience',
+                'Invalid token audience.',
+            ],
+            'multi-audience without azp' => [
+                array_merge($base, ['aud' => ['test-client-id', 'other-client']]),
+                'invalid_azp',
+                'Invalid or missing azp claim for multi-audience token.',
+            ],
+            'mismatched azp' => [
+                array_merge($base, ['azp' => 'other-client']),
+                'invalid_azp',
+                'Invalid azp claim.',
+            ],
+        ];
+    }
+
+    public function testDecodeJwtAttachesStructuralReasonsBeforeNetworkCalls(): void
+    {
+        Functions\when('get_transient')->alias(fn() => $this->fail('Unexpected JWKS lookup'));
+        Functions\when('wp_safe_remote_get')->alias(fn() => $this->fail('Unexpected JWKS fetch'));
+
+        $cases = [
+            'invalid_jwt' => ['only-two-parts', 'Invalid JWT format.'],
+            'invalid_header' => [$this->base64UrlEncode('{"kid":') . '.e30.c2ln', 'Invalid JWT header.'],
+            'missing_kid' => [$this->base64UrlEncode('{"alg":"RS256"}') . '.e30.c2ln', 'JWT is missing the required kid header.'],
+            'unsupported_algorithm' => [$this->base64UrlEncode('{"alg":"HS256","kid":"k"}') . '.e30.c2ln', 'Unsupported JWT signing algorithm.'],
+        ];
+
+        foreach ($cases as $expectedReason => [$jwt, $expectedMessage]) {
+            $result = $this->client->validate_id_token($jwt);
+            $this->assertInstanceOf(WP_Error::class, $result);
+            $this->assertSame('oidc_error', $result->get_error_code());
+            $this->assertSame($expectedMessage, $result->get_error_message());
+            $this->assertSame(['reason' => $expectedReason], $result->get_error_data());
+        }
+    }
+
+    public function testDecodeJwtRejectsAlgorithmOutsideIdpSupportedListWithReason(): void
+    {
+        Functions\when('get_option')->justReturn([
+            'client_id' => 'test-client-id',
+            'issuer' => 'https://idp.example.com',
+            'jwks_uri' => 'https://idp.example.com/.well-known/jwks.json',
+            'id_token_signing_alg_values_supported' => ['ES256'],
+        ]);
+        Functions\when('get_transient')->alias(fn() => $this->fail('Unexpected JWKS lookup'));
+
+        $client = new OIDC_Client();
+        $jwt = $this->base64UrlEncode('{"alg":"RS256","kid":"k"}') . '.e30.c2ln';
+        $result = $client->validate_id_token($jwt);
+
+        $this->assertInstanceOf(WP_Error::class, $result);
+        $this->assertSame('oidc_error', $result->get_error_code());
+        $this->assertSame('JWT algorithm not supported by the identity provider.', $result->get_error_message());
+        $this->assertSame(['reason' => 'unsupported_algorithm'], $result->get_error_data());
+    }
+
+    public function testColdCacheUnknownKidReturnsUnknownKidReasonWithoutRetry(): void
+    {
+        $published = $this->makeRsaSigningKey('published-key');
+        $unknown = $this->makeRsaSigningKey('unknown-kid');
+        Functions\when('get_transient')->justReturn(false);
+        $GLOBALS['wpdb'] = null;
+        Functions\when('wp_safe_remote_get')->justReturn([
+            'body' => json_encode(['keys' => [$published['jwk']]]),
+            'response' => ['code' => 200],
+        ]);
+
+        $token = $this->signRs256Token($this->realJwtLoginClaims(), $unknown['private_key'], 'unknown-kid');
+        $result = $this->client->validate_id_token($token);
+
+        $this->assertInstanceOf(WP_Error::class, $result);
+        $this->assertSame('oidc_error', $result->get_error_code());
+        $this->assertSame('JWT key ID is not present in the JWKS.', $result->get_error_message());
+        $this->assertSame(['reason' => 'unknown_kid'], $result->get_error_data());
     }
 }
