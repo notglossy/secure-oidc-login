@@ -332,6 +332,261 @@ class OIDCClientTest extends OIDCTestCase
     }
 
     /**
+     * UserInfo must only return non-empty JSON objects (never scalars, null or lists).
+     *
+     * @dataProvider invalidUserInfoBodyProvider
+     */
+    public function testGetUserinfoRejectsNonObjectBodies(string $body): void
+    {
+        Functions\when('wp_safe_remote_get')->justReturn([
+            'body' => $body,
+            'response' => ['code' => 200]
+        ]);
+
+        $result = $this->client->get_userinfo('access-token');
+
+        $this->assertInstanceOf(WP_Error::class, $result);
+        $this->assertSame('Invalid userinfo response.', $result->get_error_message());
+    }
+
+    public static function invalidUserInfoBodyProvider(): array
+    {
+        return [
+            'string scalar' => ['"hello"'],
+            'int scalar' => ['12345'],
+            'true scalar' => ['true'],
+            'false scalar' => ['false'],
+            'null literal' => ['null'],
+            'empty string' => ['""'],
+            'zero scalar' => ['0'],
+            'empty array' => ['[]'],
+            'empty object' => ['{}'],
+            'list of ints' => ['[1,2,3]'],
+            'list of strings' => ['["sub"]'],
+            'malformed json' => ['{"sub":"user-123"'],
+        ];
+    }
+
+    /**
+     * Valid UserInfo objects, including a sub-only object, are preserved.
+     */
+    public function testGetUserinfoPreservesValidObjectsIncludingSubOnly(): void
+    {
+        Functions\when('wp_safe_remote_get')->justReturn([
+            'body' => '{"sub":"user-123"}',
+            'response' => ['code' => 200]
+        ]);
+        $this->assertSame(['sub' => 'user-123'], $this->client->get_userinfo('access-token'));
+
+        Functions\when('wp_safe_remote_get')->justReturn([
+            'body' => '{"sub":"user-123","email":"user@example.com"}',
+            'response' => ['code' => 200]
+        ]);
+        $this->assertSame(
+            ['sub' => 'user-123', 'email' => 'user@example.com'],
+            $this->client->get_userinfo('access-token')
+        );
+    }
+
+    /**
+     * Token exchange, refresh and UserInfo logs must not contain bodies, provider
+     * descriptions, raw transport errors, content-type values or claim values,
+     * and must retain HTTP status plus only allowlisted/fixed codes.
+     *
+     * @dataProvider clientLogSafetyProvider
+     */
+    public function testClientFailureLogsContainOnlySafeStatusAndCodes(
+        string $method,
+        $response,
+        string $contentType,
+        string $expectedFragment,
+        array $forbidden
+    ): void {
+        Functions\when('is_wp_error')->alias(fn($thing) => $thing instanceof WP_Error);
+        $target = 'userinfo' === $method ? 'wp_safe_remote_get' : 'wp_safe_remote_post';
+        Functions\when($target)->justReturn($response);
+        Functions\when('wp_remote_retrieve_header')->justReturn($contentType);
+
+        $logFile = tempnam(sys_get_temp_dir(), 'oidc-client-log-');
+        $previousLog = ini_set('error_log', $logFile);
+        try {
+            if ('exchange' === $method) {
+                $result = $this->client->exchange_code('sensitive-auth-code');
+            } elseif ('refresh' === $method) {
+                $result = $this->client->refresh_token('sensitive-refresh-token');
+            } else {
+                $result = $this->client->get_userinfo('sensitive-access-token');
+            }
+
+            $this->assertInstanceOf(WP_Error::class, $result);
+            $log = (string) file_get_contents($logFile);
+            if ('' === $expectedFragment) {
+                $this->assertSame('', $log);
+            } else {
+                $this->assertStringContainsString($expectedFragment, $log);
+            }
+            foreach ($forbidden as $needle) {
+                $this->assertStringNotContainsString($needle, $log);
+                $this->assertStringNotContainsString($needle, $result->get_error_message());
+            }
+        } finally {
+            ini_set('error_log', $previousLog);
+            unlink($logFile);
+        }
+    }
+
+    public static function clientLogSafetyProvider(): array
+    {
+        $secret = 'leak-canary-9f8e7d';
+        $badTypeBody = json_encode([
+            'access_token' => $secret,
+            'id_token' => $secret,
+            'token_type' => $secret,
+        ]);
+        $arrayTypeBody = json_encode([
+            'access_token' => $secret,
+            'id_token' => $secret,
+            'token_type' => [$secret],
+        ]);
+
+        return [
+            'exchange transport' => [
+                'exchange',
+                new WP_Error('http_request_failed', 'cURL error: ' . $secret),
+                'application/json',
+                'transport_error',
+                [$secret],
+            ],
+            'exchange wrong media 200' => [
+                'exchange',
+                ['body' => $secret, 'response' => ['code' => 200]],
+                'text/html; charset=' . $secret,
+                'unexpected_content_type (HTTP status: 200)',
+                [$secret],
+            ],
+            'exchange provider description' => [
+                'exchange',
+                ['body' => json_encode(['error' => 'invalid_grant', 'error_description' => $secret]), 'response' => ['code' => 400]],
+                'application/json',
+                'invalid_grant (HTTP status: 400)',
+                [$secret],
+            ],
+            'exchange arbitrary error field' => [
+                'exchange',
+                ['body' => json_encode(['error' => $secret]), 'response' => ['code' => 400]],
+                'application/json',
+                'unknown_error (HTTP status: 400)',
+                [$secret],
+            ],
+            'exchange array error field' => [
+                'exchange',
+                ['body' => json_encode(['error' => [$secret]]), 'response' => ['code' => 400]],
+                'application/json',
+                'unknown_error (HTTP status: 400)',
+                [$secret],
+            ],
+            'exchange scalar error json' => [
+                'exchange',
+                ['body' => json_encode($secret), 'response' => ['code' => 400]],
+                'application/json',
+                'unknown_error (HTTP status: 400)',
+                [$secret],
+            ],
+            'exchange sensitive token type' => [
+                'exchange',
+                ['body' => $badTypeBody, 'response' => ['code' => 200]],
+                'application/json',
+                '',
+                [$secret],
+            ],
+            'exchange malformed token type' => [
+                'exchange',
+                ['body' => $arrayTypeBody, 'response' => ['code' => 200]],
+                'application/json',
+                '',
+                [$secret],
+            ],
+            'refresh transport' => [
+                'refresh',
+                new WP_Error('http_request_failed', 'cURL error: ' . $secret),
+                'application/json',
+                'transport_error',
+                [$secret],
+            ],
+            'refresh wrong media 200' => [
+                'refresh',
+                ['body' => $secret, 'response' => ['code' => 200]],
+                'text/html; charset=' . $secret,
+                'unexpected_content_type (HTTP status: 200)',
+                [$secret],
+            ],
+            'refresh wrong media 400' => [
+                'refresh',
+                ['body' => $secret, 'response' => ['code' => 400]],
+                'application/problem+json',
+                'unexpected_content_type (HTTP status: 400)',
+                [$secret],
+            ],
+            'refresh arbitrary error code' => [
+                'refresh',
+                ['body' => json_encode(['error' => $secret, 'error_description' => $secret]), 'response' => ['code' => 400]],
+                'application/json',
+                'unknown_error (HTTP status: 400)',
+                [$secret],
+            ],
+            'refresh 503 description' => [
+                'refresh',
+                ['body' => json_encode(['error' => 'server_error', 'error_description' => $secret]), 'response' => ['code' => 503]],
+                'application/json',
+                'http_status_error (HTTP status: 503)',
+                [$secret],
+            ],
+            'userinfo transport' => [
+                'userinfo',
+                new WP_Error('http_request_failed', 'cURL error: ' . $secret),
+                'application/json',
+                'transport_error',
+                [$secret],
+            ],
+            'userinfo wrong media 200' => [
+                'userinfo',
+                ['body' => '{"sub":"' . $secret . '"}', 'response' => ['code' => 200]],
+                'text/plain; ' . $secret,
+                'unexpected_content_type (HTTP status: 200)',
+                [$secret],
+            ],
+            'userinfo non-200 body' => [
+                'userinfo',
+                ['body' => '{"error":"' . $secret . '"}', 'response' => ['code' => 401]],
+                'application/json',
+                'http_status_error (HTTP status: 401)',
+                [$secret],
+            ],
+            'userinfo invalid list body' => [
+                'userinfo',
+                ['body' => json_encode([$secret]), 'response' => ['code' => 200]],
+                'application/json',
+                'invalid_response (HTTP status: 200)',
+                [$secret],
+            ],
+            'exchange login_required code' => [
+                'exchange',
+                ['body' => '{"error":"login_required","error_description":"' . $secret . '"}', 'response' => ['code' => 400]],
+                'application/json',
+                'login_required (HTTP status: 400)',
+                [$secret],
+            ],
+            'refresh interaction_required code' => [
+                'refresh',
+                ['body' => '{"error":"interaction_required","error_description":"' . $secret . '"}', 'response' => ['code' => 400]],
+                'application/json',
+                'interaction_required (HTTP status: 400)',
+                [$secret],
+            ],
+        ];
+    }
+
+    /**
      * Test refresh_token returns error when token endpoint not configured.
      */
     public function testRefreshTokenReturnsErrorWhenEndpointNotConfigured(): void
@@ -2162,6 +2417,7 @@ class OIDCClientTest extends OIDCTestCase
             $this->assertInstanceOf(WP_Error::class, $expired);
             $this->assertSame('oidc_error', $expired->get_error_code());
             $this->assertSame('ID token has expired.', $expired->get_error_message());
+            $this->assertSame(['reason' => 'token_expired'], $expired->get_error_data());
 
             $claims = ['sub' => 'test', 'iat' => $now, 'nbf' => $now + 3600, 'exp' => $now + 7200];
             $token = $this->signRs256Token($claims, $key['private_key'], 'time-key');
@@ -2170,6 +2426,7 @@ class OIDCClientTest extends OIDCTestCase
             $this->assertInstanceOf(WP_Error::class, $premature);
             $this->assertSame('oidc_error', $premature->get_error_code());
             $this->assertSame('ID token not yet valid.', $premature->get_error_message());
+            $this->assertSame(['reason' => 'token_not_yet_valid'], $premature->get_error_data());
         } finally {
             \Firebase\JWT\JWT::$timestamp = $previousTimestamp;
         }
@@ -2195,6 +2452,7 @@ class OIDCClientTest extends OIDCTestCase
         $this->assertInstanceOf(WP_Error::class, $result);
         $this->assertSame('oidc_error', $result->get_error_code());
         $this->assertSame('ID token signature verification failed.', $result->get_error_message());
+        $this->assertSame(['reason' => 'invalid_signature'], $result->get_error_data());
     }
 
     public function testUnusableMatchingJwkReturnsGenericDecodeError(): void
@@ -2208,6 +2466,7 @@ class OIDCClientTest extends OIDCTestCase
         $this->assertInstanceOf(WP_Error::class, $result);
         $this->assertSame('oidc_error', $result->get_error_code());
         $this->assertSame('Invalid authentication token. Please try again.', $result->get_error_message());
+        $this->assertSame(['reason' => 'decode_error'], $result->get_error_data());
     }
 
     /**
@@ -2473,6 +2732,7 @@ class OIDCClientTest extends OIDCTestCase
         $this->assertInstanceOf(WP_Error::class, $result);
         $this->assertSame('oidc_error', $result->get_error_code());
         $this->assertStringContainsString('key ID', $result->get_error_message());
+        $this->assertSame(['reason' => 'unknown_kid'], $result->get_error_data());
         $this->assertSame(1, $requests);
     }
 
@@ -3341,6 +3601,7 @@ class OIDCClientTest extends OIDCTestCase
 
         $this->assertInstanceOf(WP_Error::class, $result);
         $this->assertStringContainsString('configuration error', $result->get_error_message());
+        $this->assertSame('missing_configuration', $result->get_error_data()['reason']);
     }
 
     /**
@@ -4337,5 +4598,198 @@ class OIDCClientTest extends OIDCTestCase
 
         putenv('SECURE_OIDC_HTTP_TIMEOUT=soon');
         $this->assertSame(10, OIDC_Client::get_http_timeout());
+    }
+
+    /**
+     * @dataProvider allowlistedOauthCodeProvider
+     */
+    public function testGetSafeOauthErrorCodeReturnsAllowlistedCodes(string $code): void
+    {
+        $this->assertSame($code, OIDC_Client::get_safe_oauth_error_code($code));
+    }
+
+    public static function allowlistedOauthCodeProvider(): array
+    {
+        $codes = [
+            'invalid_request', 'unauthorized_client', 'access_denied', 'unsupported_response_type',
+            'invalid_scope', 'server_error', 'temporarily_unavailable', 'invalid_client', 'invalid_grant',
+            'unsupported_grant_type', 'invalid_token', 'insufficient_scope',
+            'login_required', 'interaction_required', 'consent_required', 'account_selection_required',
+            'invalid_request_uri', 'invalid_request_object', 'invalid_client_metadata',
+            'request_not_supported', 'request_uri_not_supported', 'registration_not_supported',
+        ];
+        return array_map(static fn(string $code): array => [$code], $codes);
+    }
+
+    /**
+     * @dataProvider unsafeOauthValueProvider
+     */
+    public function testGetSafeOauthErrorCodeFallsBackStrictly(mixed $value): void
+    {
+        $this->assertSame('unknown_error', OIDC_Client::get_safe_oauth_error_code($value));
+    }
+
+    public static function unsafeOauthValueProvider(): array
+    {
+        return [
+            'empty string' => [''],
+            'arbitrary string' => ['attacker-controlled-code'],
+            'case mismatch' => ['ACCESS_DENIED'],
+            'whitespace padded' => [' access_denied'],
+            'trailing newline' => ["access_denied\n"],
+            'array of codes' => [['access_denied']],
+            'associative error array' => [['error' => 'access_denied']],
+            'associative array with description' => [['error' => 'invalid_grant', 'error_description' => 'ignored']],
+            'nested error array' => [['error' => ['access_denied']]],
+            'non-string error field' => [['error' => 123]],
+            'unallowlisted error field' => [['error' => 'evil_code']],
+            'empty array' => [[]],
+            'null' => [null],
+            'true' => [true],
+            'false' => [false],
+            'integer' => [123],
+            'object' => [new \stdClass()],
+        ];
+    }
+
+    public function testRefreshTokenPreservesInvalidGrantCodeAndGenericMessage(): void
+    {
+        Functions\when('wp_safe_remote_post')->justReturn([
+            'body' => '{"error":"invalid_grant","error_description":"user deactivated"}',
+            'response' => ['code' => 400],
+        ]);
+        Functions\when('wp_remote_retrieve_header')->justReturn('application/json');
+
+        $result = $this->client->refresh_token('refresh-token-value');
+        $this->assertInstanceOf(WP_Error::class, $result);
+        $this->assertSame('invalid_grant', $result->get_error_code());
+        $this->assertSame('Session refresh failed. Please log in again.', $result->get_error_message());
+    }
+
+    /**
+     * @dataProvider idTokenClaimReasonProvider
+     */
+    public function testValidateIdTokenAttachesClaimFailureReasons(array $claims, string $expectedReason, string $expectedMessage): void
+    {
+        $client = $this->createClientWithStubbedJwt($claims);
+        $result = $client->validate_id_token('header.payload.signature');
+
+        $this->assertInstanceOf(WP_Error::class, $result);
+        $this->assertSame('oidc_error', $result->get_error_code());
+        $this->assertSame($expectedMessage, $result->get_error_message());
+        $this->assertSame(['reason' => $expectedReason], $result->get_error_data());
+    }
+
+    public static function idTokenClaimReasonProvider(): array
+    {
+        $base = ['sub' => 'user-123', 'iss' => 'https://idp.example.com', 'aud' => 'test-client-id'];
+        return [
+            'missing subject' => [
+                ['iss' => 'https://idp.example.com', 'aud' => 'test-client-id'],
+                'missing_subject',
+                'Missing required sub claim in ID token.',
+            ],
+            'empty subject' => [
+                array_merge($base, ['sub' => '']),
+                'missing_subject',
+                'Missing required sub claim in ID token.',
+            ],
+            'missing iat' => [
+                array_merge($base, ['iat' => null]),
+                'missing_timestamps',
+                'ID token is missing required iat or exp claim.',
+            ],
+            'missing exp' => [
+                array_merge($base, ['exp' => null]),
+                'missing_timestamps',
+                'ID token is missing required iat or exp claim.',
+            ],
+            'missing iss claim' => [
+                ['sub' => 'user-123', 'aud' => 'test-client-id'],
+                'missing_issuer',
+                'Invalid token issuer.',
+            ],
+            'mismatched issuer' => [
+                array_merge($base, ['iss' => 'https://evil.example.com']),
+                'invalid_issuer',
+                'Invalid token issuer.',
+            ],
+            'mismatched audience' => [
+                array_merge($base, ['aud' => 'other-client']),
+                'invalid_audience',
+                'Invalid token audience.',
+            ],
+            'multi-audience without azp' => [
+                array_merge($base, ['aud' => ['test-client-id', 'other-client']]),
+                'invalid_azp',
+                'Invalid or missing azp claim for multi-audience token.',
+            ],
+            'mismatched azp' => [
+                array_merge($base, ['azp' => 'other-client']),
+                'invalid_azp',
+                'Invalid azp claim.',
+            ],
+        ];
+    }
+
+    public function testDecodeJwtAttachesStructuralReasonsBeforeNetworkCalls(): void
+    {
+        Functions\when('get_transient')->alias(fn() => $this->fail('Unexpected JWKS lookup'));
+        Functions\when('wp_safe_remote_get')->alias(fn() => $this->fail('Unexpected JWKS fetch'));
+
+        $cases = [
+            'invalid_jwt' => ['only-two-parts', 'Invalid JWT format.'],
+            'invalid_header' => [$this->base64UrlEncode('{"kid":') . '.e30.c2ln', 'Invalid JWT header.'],
+            'missing_kid' => [$this->base64UrlEncode('{"alg":"RS256"}') . '.e30.c2ln', 'JWT is missing the required kid header.'],
+            'unsupported_algorithm' => [$this->base64UrlEncode('{"alg":"HS256","kid":"k"}') . '.e30.c2ln', 'Unsupported JWT signing algorithm.'],
+        ];
+
+        foreach ($cases as $expectedReason => [$jwt, $expectedMessage]) {
+            $result = $this->client->validate_id_token($jwt);
+            $this->assertInstanceOf(WP_Error::class, $result);
+            $this->assertSame('oidc_error', $result->get_error_code());
+            $this->assertSame($expectedMessage, $result->get_error_message());
+            $this->assertSame(['reason' => $expectedReason], $result->get_error_data());
+        }
+    }
+
+    public function testDecodeJwtRejectsAlgorithmOutsideIdpSupportedListWithReason(): void
+    {
+        Functions\when('get_option')->justReturn([
+            'client_id' => 'test-client-id',
+            'issuer' => 'https://idp.example.com',
+            'jwks_uri' => 'https://idp.example.com/.well-known/jwks.json',
+            'id_token_signing_alg_values_supported' => ['ES256'],
+        ]);
+        Functions\when('get_transient')->alias(fn() => $this->fail('Unexpected JWKS lookup'));
+
+        $client = new OIDC_Client();
+        $jwt = $this->base64UrlEncode('{"alg":"RS256","kid":"k"}') . '.e30.c2ln';
+        $result = $client->validate_id_token($jwt);
+
+        $this->assertInstanceOf(WP_Error::class, $result);
+        $this->assertSame('oidc_error', $result->get_error_code());
+        $this->assertSame('JWT algorithm not supported by the identity provider.', $result->get_error_message());
+        $this->assertSame(['reason' => 'unsupported_algorithm'], $result->get_error_data());
+    }
+
+    public function testColdCacheUnknownKidReturnsUnknownKidReasonWithoutRetry(): void
+    {
+        $published = $this->makeRsaSigningKey('published-key');
+        $unknown = $this->makeRsaSigningKey('unknown-kid');
+        Functions\when('get_transient')->justReturn(false);
+        $GLOBALS['wpdb'] = null;
+        Functions\when('wp_safe_remote_get')->justReturn([
+            'body' => json_encode(['keys' => [$published['jwk']]]),
+            'response' => ['code' => 200],
+        ]);
+
+        $token = $this->signRs256Token($this->realJwtLoginClaims(), $unknown['private_key'], 'unknown-kid');
+        $result = $this->client->validate_id_token($token);
+
+        $this->assertInstanceOf(WP_Error::class, $result);
+        $this->assertSame('oidc_error', $result->get_error_code());
+        $this->assertSame('JWT key ID is not present in the JWKS.', $result->get_error_message());
+        $this->assertSame(['reason' => 'unknown_kid'], $result->get_error_data());
     }
 }

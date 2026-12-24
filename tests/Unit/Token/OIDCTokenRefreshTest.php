@@ -781,6 +781,101 @@ class OIDCTokenRefreshTest extends OIDCTestCase
         $this->assertInstanceOf(WP_Error::class, $result);
     }
 
+    public static function refreshFailureLogScenarioProvider(): array
+    {
+        return [
+            'stored refresh token WP_Error' => ['stored_token_error', 'Unable to retrieve stored refresh token'],
+            'token endpoint WP_Error' => ['token_endpoint_error', 'Token endpoint request failed'],
+            'token storage WP_Error' => ['store_error', 'Failed to store refreshed tokens'],
+            'id_token validation WP_Error' => ['id_token_error', 'Refreshed id_token validation failed'],
+            'incomplete token response' => ['missing_access_token', 'Missing access_token in refresh response'],
+            'subject mismatch claims' => ['subject_mismatch', 'Refreshed id_token sub claim does not match stored subject'],
+        ];
+    }
+
+    /**
+     * Refresh failure logs must never include remote, claim or token-derived details.
+     *
+     * @dataProvider refreshFailureLogScenarioProvider
+     */
+    public function testRefreshFailureLogsDoNotDiscloseRemoteOrTokenDetails(string $scenario, string $expectedReason): void
+    {
+        $user_id = 123;
+        $marker = 'sensitive-remote-or-token-detail-7f3c9a';
+
+        Functions\when('get_option')->justReturn([
+            'enforce_refresh_token_rotation' => false,
+        ]);
+
+        switch ($scenario) {
+            case 'stored_token_error':
+                $this->token_manager->shouldReceive('get_refresh_token')->with($user_id)->once()
+                    ->andReturn(new WP_Error('oidc_token_read_failed', 'Decrypt failed for ' . $marker));
+                break;
+
+            case 'token_endpoint_error':
+                $this->token_manager->shouldReceive('get_refresh_token')->with($user_id)->once()
+                    ->andReturn('old-' . $marker);
+                $this->client->shouldReceive('refresh_token')->once()
+                    ->andReturn(new WP_Error('oidc_http_error', 'IdP rejected ' . $marker));
+                break;
+
+            case 'store_error':
+                $tokens = [
+                    'access_token' => 'new-' . $marker,
+                    'refresh_token' => 'rotated-' . $marker,
+                ];
+                $this->token_manager->shouldReceive('get_refresh_token')->with($user_id)->once()
+                    ->andReturn('old-refresh-token');
+                $this->client->shouldReceive('refresh_token')->once()->andReturn($tokens);
+                $this->token_manager->shouldReceive('was_refresh_token_rotated')->once()->andReturn(true);
+                $this->token_manager->shouldReceive('store_tokens')->once()
+                    ->andReturn(new WP_Error('oidc_encryption_failed', 'Encryption failed for ' . $marker));
+                break;
+
+            case 'id_token_error':
+                $tokens = [
+                    'access_token' => 'new-' . $marker,
+                    'id_token' => 'jwt-' . $marker,
+                ];
+                $this->token_manager->shouldReceive('get_refresh_token')->with($user_id)->once()
+                    ->andReturn('old-refresh-token');
+                $this->client->shouldReceive('refresh_token')->once()->andReturn($tokens);
+                $this->client->shouldReceive('validate_id_token')->once()
+                    ->andReturn(new WP_Error('oidc_error', 'Claim rejected: ' . $marker));
+                break;
+
+            case 'missing_access_token':
+                $this->token_manager->shouldReceive('get_refresh_token')->with($user_id)->once()
+                    ->andReturn('old-refresh-token');
+                $this->client->shouldReceive('refresh_token')->once()->andReturn([
+                    'access_token' => '',
+                    'refresh_token' => $marker,
+                    'error_description' => $marker,
+                ]);
+                break;
+
+            case 'subject_mismatch':
+                Functions\when('get_user_meta')->justReturn('stored-' . $marker);
+                $tokens = [
+                    'access_token' => 'new-access-token',
+                    'id_token' => 'jwt-' . $marker,
+                ];
+                $this->token_manager->shouldReceive('get_refresh_token')->with($user_id)->once()
+                    ->andReturn('old-refresh-token');
+                $this->client->shouldReceive('refresh_token')->once()->andReturn($tokens);
+                $this->client->shouldReceive('validate_id_token')->once()
+                    ->andReturn(['sub' => 'remote-' . $marker]);
+                break;
+        }
+
+        [$result, $log] = $this->captureErrorLog(fn () => $this->refresh->refresh($user_id));
+
+        $this->assertInstanceOf(WP_Error::class, $result);
+        $this->assertStringContainsString($expectedReason, $log);
+        $this->assertStringNotContainsString($marker, $log);
+    }
+
     /**
      * Test same refresh token returned fails when rotation enforced.
      */

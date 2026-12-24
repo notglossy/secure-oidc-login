@@ -492,7 +492,7 @@ class OIDC_Token_Refresh {
 		// a session claim) so a superseded worker never sends a newer token.
 		$refresh_token = $this->token_manager->get_refresh_token( $user_id );
 		if ( is_wp_error( $refresh_token ) ) {
-			$this->log_refresh_failure( $user_id, $refresh_token->get_error_message() );
+			$this->log_refresh_failure( $user_id, 'Unable to retrieve stored refresh token' );
 			return $refresh_token;
 		}
 
@@ -555,7 +555,7 @@ class OIDC_Token_Refresh {
 		// Store the new tokens
 		$store_result = $this->token_manager->store_tokens( $user_id, $tokens );
 		if ( is_wp_error( $store_result ) ) {
-			$this->log_refresh_failure( $user_id, 'Failed to store refreshed tokens: ' . $store_result->get_error_message() );
+			$this->log_refresh_failure( $user_id, 'Failed to store refreshed tokens' );
 			return $store_result;
 		}
 
@@ -818,7 +818,7 @@ class OIDC_Token_Refresh {
 		// Validate JWT signature, issuer, audience, expiration, and at_hash
 		$claims = $this->client->validate_id_token( $tokens['id_token'], null, null, $tokens['access_token'] ?? null );
 		if ( is_wp_error( $claims ) ) {
-			$this->log_refresh_failure( $user_id, 'Refreshed id_token validation failed: ' . $claims->get_error_message() );
+			$this->log_refresh_failure( $user_id, 'Refreshed id_token validation failed' );
 			return new WP_Error(
 				'oidc_refresh_id_token_invalid',
 				__( 'Token refresh failed: refreshed id_token failed validation.', 'secure-oidc-login' )
@@ -877,7 +877,7 @@ class OIDC_Token_Refresh {
 	 * Log token refresh failure.
 	 *
 	 * @param int    $user_id The WordPress user ID.
-	 * @param string $error   The error message.
+	 * @param string $error   Fixed, controlled failure reason (never remote or token-derived text).
 	 * @return void
 	 */
 	private function log_refresh_failure( int $user_id, string $error ): void {

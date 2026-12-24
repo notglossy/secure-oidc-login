@@ -72,6 +72,7 @@ class OIDCUserHandlerTest extends OIDCTestCase
 
         $this->assertInstanceOf(WP_Error::class, $result);
         $this->assertStringContainsString('subject', $result->get_error_message());
+        $this->assertSame('missing_subject', $result->get_error_data()['reason'] ?? null);
     }
 
     /**
@@ -140,6 +141,7 @@ class OIDCUserHandlerTest extends OIDCTestCase
         $this->assertInstanceOf(WP_Error::class, $result);
         $this->assertSame('oidc_error', $result->get_error_code());
         $this->assertStringContainsString('email address not verified', $result->get_error_message());
+        $this->assertSame('email_unverified', $result->get_error_data()['reason'] ?? null);
         $this->assertStringNotContainsString('blocked.test', $result->get_error_message());
     }
 
@@ -326,6 +328,7 @@ class OIDCUserHandlerTest extends OIDCTestCase
 
         $this->assertInstanceOf(WP_Error::class, $result);
         $this->assertStringContainsString('user creation is disabled', $result->get_error_message());
+        $this->assertSame('creation_disabled', $result->get_error_data()['reason'] ?? null);
     }
 
     /**
@@ -1064,6 +1067,7 @@ class OIDCUserHandlerTest extends OIDCTestCase
 
         $this->assertInstanceOf(WP_Error::class, $result);
         $this->assertStringContainsString('Email is required', $result->get_error_message());
+        $this->assertSame('missing_email', $result->get_error_data()['reason'] ?? null);
     }
 
     /**
@@ -1090,6 +1094,7 @@ class OIDCUserHandlerTest extends OIDCTestCase
 
         $this->assertInstanceOf(WP_Error::class, $result);
         $this->assertStringContainsString('Invalid email', $result->get_error_message());
+        $this->assertSame('invalid_email', $result->get_error_data()['reason'] ?? null);
     }
 
     /**
@@ -1102,7 +1107,7 @@ class OIDCUserHandlerTest extends OIDCTestCase
         Functions\when('is_email')->justReturn(true);
         Functions\when('sanitize_user')->alias(fn($username) => $username);
         Functions\when('wp_insert_user')->justReturn(
-            new WP_Error('insert_failed', 'Database error')
+            new WP_Error('insert_failed', 'Database error for private@example.com', ['reason' => 'creation_disabled'])
         );
 
         $claims = $this->getSampleClaims();
@@ -1111,7 +1116,9 @@ class OIDCUserHandlerTest extends OIDCTestCase
         $result = $this->handler->get_or_create_user($claims);
 
         $this->assertInstanceOf(WP_Error::class, $result);
-        $this->assertSame('insert_failed', $result->get_error_code());
+        $this->assertSame('oidc_error', $result->get_error_code());
+        $this->assertSame(['reason' => 'user_insert_failed'], $result->get_error_data());
+        $this->assertStringNotContainsString('private@example.com', $result->get_error_message());
     }
 
     /**
@@ -1516,5 +1523,361 @@ class OIDCUserHandlerTest extends OIDCTestCase
 
         $this->assertInstanceOf(WP_Error::class, $result);
         $this->assertSame('oidc_metadata_storage_failed', $result->get_error_code());
+    }
+
+    /**
+     * Non-string mapped email claims must fail closed before merge or lookup.
+     *
+     * @dataProvider malformedTextClaimProvider
+     */
+    public function testMalformedTextClaimsAreRejected(
+        array $idTokenOverrides,
+        array $userinfoOverrides,
+        array $settingsOverrides = []
+    ): void {
+        if ([] !== $settingsOverrides) {
+            Functions\when('get_option')->justReturn(array_merge([
+                'create_users' => true,
+                'require_verified_email' => true,
+                'default_role' => 'subscriber',
+                'username_claim' => 'preferred_username',
+                'email_claim' => 'email',
+                'first_name_claim' => 'given_name',
+                'last_name_claim' => 'family_name',
+                'allowed_email_domains' => '',
+            ], $settingsOverrides));
+            $handler = new OIDC_User_Handler();
+        } else {
+            $handler = $this->handler;
+        }
+
+        Functions\expect('wp_insert_user')->never();
+        Functions\expect('wp_update_user')->never();
+
+        $idToken = array_merge($this->getSampleClaims(), $idTokenOverrides);
+        $userinfo = array_merge(['sub' => $idToken['sub']], $userinfoOverrides);
+
+        $result = $handler->get_or_create_user($idToken, $userinfo);
+
+        $this->assertInstanceOf(WP_Error::class, $result);
+        $this->assertSame('oidc_invalid_claim', $result->get_error_code());
+        $this->assertStringNotContainsString('private-payload', $result->get_error_message());
+    }
+
+    /**
+     * @return array<string, array{0: array<string, mixed>, 1: array<string, mixed>, 2?: array<string, string>}>
+     */
+    public static function malformedTextClaimProvider(): array
+    {
+        $object = new \stdClass();
+        $object->private = 'private-payload';
+
+        return [
+            'email object in ID token' => [['email' => $object], []],
+            'email array in UserInfo' => [[], ['email' => ['private-payload']]],
+            'email integer in ID token' => [['email' => 12345], []],
+            'email null in ID token' => [['email' => null], []],
+            'email null in UserInfo' => [[], ['email' => null]],
+            'mapped email claim array' => [
+                ['custom_mail' => ['private-payload']],
+                [],
+                ['email_claim' => 'custom_mail'],
+            ],
+            'mapped email claim array in UserInfo' => [
+                ['custom_mail' => 'mapped@example.com'],
+                ['custom_mail' => ['private-payload']],
+                ['email_claim' => 'custom_mail'],
+            ],
+        ];
+    }
+
+    public function testLinkedUserIgnoresMalformedOptionalProfileClaims(): void
+    {
+        $claims = $this->getSampleClaims();
+        $this->fakeUserMeta([
+            42 => [
+                'oidc_subject' => $claims['sub'],
+                'oidc_issuer' => $claims['iss'],
+            ],
+        ]);
+        $existingUser = new WP_User(42, 'linkeduser', $claims['email']);
+        Functions\when('get_user_by')->alias(
+            fn($field, $value) => 'ID' === $field && 42 === $value ? $existingUser : false
+        );
+        Functions\expect('wp_update_user')->never();
+        Functions\expect('wp_insert_user')->never();
+
+        $result = $this->handler->get_or_create_user(array_merge($claims, [
+            'name' => ['private-payload'],
+            'preferred_username' => ['private-payload'],
+            'given_name' => ['private-payload'],
+            'family_name' => 987,
+        ]));
+
+        $this->assertInstanceOf(WP_User::class, $result);
+        $this->assertSame(42, $result->ID);
+    }
+
+    public function testNewUserIgnoresMalformedOptionalProfileClaims(): void
+    {
+        Functions\when('is_email')->justReturn(true);
+        $inserted = null;
+        Functions\when('wp_insert_user')->alias(static function ($userdata) use (&$inserted) {
+            $inserted = $userdata;
+            return 55;
+        });
+        Functions\when('get_user_by')->alias(
+            static function ($field, $value) use (&$inserted) {
+                return 'ID' === $field && 55 === $value ? new WP_User(55, $inserted['user_login'], $inserted['user_email']) : false;
+            }
+        );
+
+        $claims = $this->getSampleClaims();
+        $result = $this->handler->get_or_create_user(array_merge($claims, [
+            'name' => ['private-payload'],
+            'preferred_username' => ['private-payload'],
+            'given_name' => ['private-payload'],
+            'family_name' => new \stdClass(),
+        ]));
+
+        $this->assertInstanceOf(WP_User::class, $result);
+        $this->assertSame(55, $result->ID);
+        $this->assertIsArray($inserted);
+        $this->assertSame($claims['email'], $inserted['user_email']);
+        $this->assertStringStartsNotWith('private-payload', $inserted['user_login']);
+    }
+
+    public function testMappedMailClaimAllowsUnmappedMalformedEmailAndRejectsMalformedMail(): void
+    {
+        Functions\when('get_option')->justReturn([
+            'create_users' => true,
+            'require_verified_email' => true,
+            'email_claim' => 'mail',
+            'allowed_email_domains' => '',
+        ]);
+        Functions\when('is_email')->justReturn(true);
+        Functions\when('get_user_by')->alias(
+            fn($field, $value) => 'ID' === $field ? new WP_User(66, 'mailuser', 'mapped@example.com') : false
+        );
+
+        $handler = new OIDC_User_Handler();
+        $claims = [
+            'sub' => 'mail-sub-1',
+            'iss' => 'https://idp.example.com',
+            'mail' => 'mapped@example.com',
+            'email' => ['unmapped-non-string'],
+            'email_verified' => true,
+        ];
+
+        $result = $handler->get_or_create_user($claims);
+        $this->assertInstanceOf(WP_User::class, $result);
+
+        Functions\expect('wp_insert_user')->never();
+        $badResult = $handler->get_or_create_user(array_merge($claims, ['mail' => ['private-payload']]));
+        $this->assertInstanceOf(WP_Error::class, $badResult);
+        $this->assertSame('oidc_invalid_claim', $badResult->get_error_code());
+    }
+
+    public function testSubOnlyAndUnrelatedStructuredClaimsArePreserved(): void
+    {
+        $existingUser = new WP_User(42, 'linkeduser', 'user@example.com');
+        $this->fakeUserMeta([
+            42 => [
+                'oidc_subject' => 'user-123-abc',
+                'oidc_issuer' => 'https://idp.example.com',
+            ],
+        ]);
+        Functions\when('get_user_by')->alias(
+            fn($field, $value) => 'ID' === $field && 42 === $value ? $existingUser : false
+        );
+
+        // Matching sub-only claims with no optional text values still authenticate.
+        $result = $this->handler->get_or_create_user(
+            ['sub' => 'user-123-abc', 'iss' => 'https://idp.example.com'],
+            ['sub' => 'user-123-abc']
+        );
+        $this->assertInstanceOf(WP_User::class, $result);
+
+        // Null optional text claims and unrelated structured claims are accepted.
+        $claims = [
+            'sub' => 'user-123-abc',
+            'iss' => 'https://idp.example.com',
+            'given_name' => null,
+            'family_name' => null,
+            'preferred_username' => null,
+            'address' => ['street_address' => '123 Example St'],
+            'custom_struct' => ['nested' => [1, 2]],
+        ];
+        $result = $this->handler->get_or_create_user($claims);
+        $this->assertInstanceOf(WP_User::class, $result);
+    }
+
+    public function testNormalProfileWithMappedTextClaimsStillSucceeds(): void
+    {
+        Functions\when('get_option')->justReturn([
+            'create_users' => true,
+            'require_verified_email' => true,
+            'default_role' => 'subscriber',
+            'username_claim' => 'login_name',
+            'email_claim' => 'mail_address',
+            'first_name_claim' => 'first_label',
+            'last_name_claim' => 'last_label',
+            'allowed_email_domains' => '',
+        ]);
+        Functions\when('get_user_by')->alias(
+            fn($field, $value) => 'ID' === $field ? new WP_User(1, 'mappeduser', 'mapped@example.com') : false
+        );
+
+        $handler = new OIDC_User_Handler();
+        $result = $handler->get_or_create_user([
+            'sub' => 'mapped-sub-1',
+            'iss' => 'https://idp.example.com',
+            'mail_address' => 'mapped@example.com',
+            'email_verified' => true,
+            'login_name' => 'mappeduser',
+            'first_label' => 'Mapped',
+            'last_label' => 'Person',
+            'name' => 'Mapped Person',
+        ]);
+
+        $this->assertInstanceOf(WP_User::class, $result);
+    }
+
+    public function testHandlerLogsExcludeSensitiveDataAndWpErrorMessages(): void
+    {
+        $run = static function (callable $callback): string {
+            $logFile = tempnam(sys_get_temp_dir(), 'oidc-user-log-');
+            $previousLog = ini_set('error_log', $logFile);
+            try {
+                $callback();
+                return (string) file_get_contents($logFile);
+            } finally {
+                ini_set('error_log', $previousLog);
+                unlink($logFile);
+            }
+        };
+
+        $secretSub = 'secret-subject-98765';
+        $otherSub = 'other-secret-subject-12345';
+
+        $mismatchResult = null;
+        $mismatchLog = $run(function () use (&$mismatchResult, $secretSub, $otherSub) {
+            $mismatchResult = $this->handler->get_or_create_user(
+                ['sub' => $secretSub, 'email' => 'private.person@example.com'],
+                ['sub' => $otherSub]
+            );
+        });
+        $this->assertInstanceOf(WP_Error::class, $mismatchResult);
+        $this->assertSame('oidc_sub_mismatch', $mismatchResult->get_error_code());
+        $this->assertSame('', $mismatchLog);
+        $this->assertStringNotContainsString($secretSub, $mismatchLog);
+        $this->assertStringNotContainsString($otherSub, $mismatchLog);
+        $this->assertStringNotContainsString('private.person@example.com', $mismatchLog);
+
+        Functions\when('get_option')->justReturn([
+            'create_users' => true,
+            'require_verified_email' => true,
+            'allowed_email_domains' => 'allowed.example',
+        ]);
+        $domainResult = null;
+        $domainLog = $run(function () use (&$domainResult, $secretSub) {
+            $domainResult = (new OIDC_User_Handler())->get_or_create_user([
+                'sub' => $secretSub,
+                'email' => 'private.person@blocked.example',
+                'email_verified' => true,
+            ]);
+        });
+        $this->assertInstanceOf(WP_Error::class, $domainResult);
+        $this->assertSame('oidc_domain_not_allowed', $domainResult->get_error_code());
+        $this->assertSame('', $domainLog);
+        $this->assertStringNotContainsString('private.person@blocked.example', $domainLog);
+        $this->assertStringNotContainsString($secretSub, $domainLog);
+
+        Functions\when('get_option')->justReturn([
+            'create_users' => true,
+            'require_verified_email' => true,
+            'allowed_email_domains' => '',
+            'first_name_claim' => 'given_name',
+            'last_name_claim' => 'family_name',
+            'username_claim' => 'preferred_username',
+            'email_claim' => 'email',
+        ]);
+        $claims = [
+            'sub' => $secretSub,
+            'iss' => 'https://idp.example.com',
+            'email' => 'private.person@example.com',
+            'email_verified' => true,
+            'given_name' => 'Private',
+        ];
+        $existingUser = new WP_User(99, 'privateuser', 'private.person@example.com');
+        Functions\when('get_users')->justReturn([]);
+        Functions\when('get_user_by')->alias(
+            fn($field, $value) => 'email' === $field ? $existingUser : false
+        );
+        Functions\when('update_user_meta')->justReturn(false);
+
+        $linkResult = null;
+        $linkLog = $run(function () use (&$linkResult, $claims) {
+            $linkResult = (new OIDC_User_Handler())->get_or_create_user($claims);
+        });
+        $this->assertInstanceOf(WP_Error::class, $linkResult);
+        $this->assertSame('oidc_metadata_storage_failed', $linkResult->get_error_code());
+        $this->assertSame('', $linkLog);
+        $this->assertStringNotContainsString('private.person@example.com', $linkLog);
+        $this->assertStringNotContainsString($secretSub, $linkLog);
+
+        // Linked user whose profile update fails with a WP_Error containing personal data.
+        $this->fakeUserMeta([42 => ['oidc_subject' => $secretSub, 'oidc_issuer' => 'https://idp.example.com']]);
+        $linkedUser = new WP_User(42, 'linkedprivate', 'private.person@example.com');
+        Functions\when('get_user_by')->alias(
+            fn($field, $value) => 'ID' === $field ? $linkedUser : false
+        );
+        Functions\when('wp_update_user')->justReturn(
+            new WP_Error('private.person@example.com', 'SQL failure for private.person@example.com and ' . $secretSub)
+        );
+
+        $updateResult = null;
+        $updateLog = $run(function () use (&$updateResult, $claims) {
+            $updateResult = (new OIDC_User_Handler())->get_or_create_user($claims);
+        });
+        $this->assertInstanceOf(WP_User::class, $updateResult);
+        $this->assertSame(42, $updateResult->ID);
+        $this->assertStringContainsString('profile_update_failed', $updateLog);
+        $this->assertStringNotContainsString('user_id', $updateLog);
+        $this->assertStringNotContainsString('private.person@example.com', $updateLog);
+        $this->assertStringNotContainsString($secretSub, $updateLog);
+        $this->assertStringNotContainsString('SQL failure', $updateLog);
+    }
+
+    public function testUserRetrievalFailureLogExcludesPersonalData(): void
+    {
+        $this->fakeUserMeta([]);
+        Functions\when('get_user_by')->justReturn(false);
+        Functions\when('wp_insert_user')->justReturn(77);
+        Functions\when('update_user_meta')->justReturn(true);
+
+        $secretSub = 'secret-subject-98765';
+        $email = 'private.person@example.com';
+
+        $logFile = tempnam(sys_get_temp_dir(), 'oidc-user-log-');
+        $previousLog = ini_set('error_log', $logFile);
+        try {
+            $result = $this->handler->get_or_create_user([
+                'sub' => $secretSub,
+                'iss' => 'https://idp.example.com',
+                'email' => $email,
+                'email_verified' => true,
+            ]);
+            $log = (string) file_get_contents($logFile);
+        } finally {
+            ini_set('error_log', $previousLog);
+            unlink($logFile);
+        }
+
+        $this->assertInstanceOf(WP_Error::class, $result);
+        $this->assertSame('oidc_user_retrieval_failed', $result->get_error_code());
+        $this->assertSame('', $log);
+        $this->assertStringNotContainsString($secretSub, $log);
+        $this->assertStringNotContainsString($email, $log);
     }
 }

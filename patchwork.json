@@ -1,3 +1,3 @@
 {
-  "redefinable-internals": ["getenv"]
+  "redefinable-internals": ["getenv", "header", "headers_sent", "setcookie"]
 }

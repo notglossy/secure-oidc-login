@@ -175,6 +175,21 @@ class OIDCNativeLoginGuardTest extends OIDCTestCase
         $this->assertSame($user, $plugin->block_native_authentication($user, 'admin', 'password'));
     }
 
+    public function testPartialStoredSettingsWithoutEndpointsKeepNativeLoginAvailable(): void
+    {
+        $this->stubLoginOptions([
+            'disable_native_login' => true,
+            'client_id' => 'client-only',
+        ]);
+        $plugin = $this->createPlugin();
+        $user = new WP_User(7, 'admin');
+
+        $this->expectOutputString('');
+        $plugin->hide_native_login_form();
+        $plugin->add_login_button();
+        $this->assertSame($user, $plugin->block_native_authentication($user, 'admin', 'password'));
+    }
+
     private function configureEnvironmentOnlyProvider(): void
     {
         Functions\when('get_option')->justReturn(false);

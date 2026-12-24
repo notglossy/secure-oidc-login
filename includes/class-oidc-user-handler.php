@@ -52,6 +52,13 @@ class OIDC_User_Handler {
 	 * @return WP_User|WP_Error WordPress user object or error.
 	 */
 	public function get_or_create_user( array $id_token_claims, array $userinfo = array() ): WP_User|WP_Error {
+		// SECURITY: The mapped email claim must be a string when present in either
+		// source; other non-string optional profile claims are ignored by mapping.
+		$claim_error = $this->validate_mapped_email( $id_token_claims, $userinfo );
+		if ( null !== $claim_error ) {
+			return $claim_error;
+		}
+
 		// SECURITY: Validate sub claim consistency per OIDC Core spec §5.3.4.
 		// The ID token's sub was cryptographically verified via JWT signature, but the
 		// UserInfo response is only authenticated by the bearer access token. If the
@@ -60,13 +67,6 @@ class OIDC_User_Handler {
 		// takeover. $userinfo is empty when no UserInfo endpoint is configured.
 		if ( ! empty( $userinfo ) && isset( $id_token_claims['sub'] )
 			&& ( $userinfo['sub'] ?? null ) !== $id_token_claims['sub'] ) {
-			$log_msg = sprintf(
-				'Sub claim mismatch between ID token and UserInfo (id_token sub: %s, userinfo sub: %s)',
-				$id_token_claims['sub'],
-				is_scalar( $userinfo['sub'] ?? null ) ? $userinfo['sub'] : '(missing or invalid)'
-			);
-			error_log( '[Secure OIDC Login] ' . $log_msg );
-
 			return new WP_Error(
 				'oidc_sub_mismatch',
 				__( 'Authentication failed: subject identifier mismatch between ID token and UserInfo.', 'secure-oidc-login' )
@@ -84,8 +84,8 @@ class OIDC_User_Handler {
 		// SECURITY: Taken from the validated ID token, never from UserInfo.
 		$issuer = (string) ( $id_token_claims['iss'] ?? '' );
 
-		if ( empty( $subject ) ) {
-			return new WP_Error( 'oidc_error', __( 'Missing subject claim in token.', 'secure-oidc-login' ) );
+		if ( ! is_string( $subject ) || '' === $subject ) {
+			return new WP_Error( 'oidc_error', __( 'Missing subject claim in token.', 'secure-oidc-login' ), array( 'reason' => 'missing_subject' ) );
 		}
 
 		$email         = $this->get_claim_value( $claims, 'email_claim', 'email' );
@@ -102,16 +102,8 @@ class OIDC_User_Handler {
 		// A configured allowlist also rejects a missing email because its domain
 		// cannot be checked. With no allowlist, linked users may omit email as before.
 		if ( $has_allowlist && ! $this->is_email_domain_allowed( $email ) ) {
-			// SECURITY: Log domain filtering rejections for security auditing
-			$domain  = substr( $email, strpos( $email, '@' ) + 1 );
-			$log_msg = sprintf(
-				'OIDC authentication blocked: email domain not allowed (email: %s, domain: %s, subject: %s)',
-				$email,
-				$domain,
-				$subject
-			);
-			error_log( '[Secure OIDC Login] ' . $log_msg );
-
+			$email_parts = explode( '@', $email );
+			$domain      = 2 === count( $email_parts ) ? $email_parts[1] : '';
 			return new WP_Error(
 				'oidc_domain_not_allowed',
 				sprintf(
@@ -150,8 +142,6 @@ class OIDC_User_Handler {
 			// SECURITY: The database matches emails with a collation that also ignores
 			// accents, so a lookalike address can return someone else's account.
 			if ( $user && 0 !== strcasecmp( $user->user_email, $email ) ) {
-				error_log( sprintf( '[Secure OIDC Login] Refused to link by email: address is only similar to the one on the account (user_id: %d)', $user->ID ) );
-
 				return new WP_Error(
 					'oidc_email_mismatch',
 					__( 'Cannot link account: the email address does not exactly match an existing account.', 'secure-oidc-login' )
@@ -164,8 +154,6 @@ class OIDC_User_Handler {
 				// email matches. An administrator can allow it by deleting the user's
 				// oidc_subject meta (see README).
 				if ( OIDC_User_Index::is_linked_to_other_identity( $user->ID, $subject, $issuer ) ) {
-					error_log( sprintf( '[Secure OIDC Login] Refused to link by email: account is already linked to another OIDC identity (user_id: %d)', $user->ID ) );
-
 					return new WP_Error(
 						'oidc_account_already_linked',
 						__( 'Cannot link account: it is already linked to a different identity.', 'secure-oidc-login' )
@@ -178,14 +166,6 @@ class OIDC_User_Handler {
 				$subject_stored = OIDC_User_Index::link_subject( $user->ID, $subject, $issuer );
 
 				if ( false === $subject_stored ) {
-					$error_msg = sprintf(
-						'Failed to link OIDC identity to existing user (user_id: %d, email: %s, subject: %s)',
-						$user->ID,
-						$email,
-						$subject
-					);
-					error_log( '[Secure OIDC Login] ' . $error_msg );
-
 					return new WP_Error(
 						'oidc_metadata_storage_failed',
 						__( 'Failed to link your identity. Please contact the site administrator.', 'secure-oidc-login' )
@@ -199,7 +179,7 @@ class OIDC_User_Handler {
 
 		// No existing user found - check if we should create one
 		if ( ! Secure_OIDC_Login::get_bool_setting( 'create_users', $this->options ) ) {
-			return new WP_Error( 'oidc_error', __( 'User does not exist and automatic user creation is disabled.', 'secure-oidc-login' ) );
+			return new WP_Error( 'oidc_error', __( 'User does not exist and automatic user creation is disabled.', 'secure-oidc-login' ), array( 'reason' => 'creation_disabled' ) );
 		}
 
 		return $this->create_user( $subject, $issuer, $claims );
@@ -252,11 +232,11 @@ class OIDC_User_Handler {
 		$email    = $this->get_claim_value( $claims, 'email_claim', 'email' );
 
 		if ( empty( $email ) ) {
-			return new WP_Error( 'oidc_error', __( 'Email is required to create a user.', 'secure-oidc-login' ) );
+			return new WP_Error( 'oidc_error', __( 'Email is required to create a user.', 'secure-oidc-login' ), array( 'reason' => 'missing_email' ) );
 		}
 
 		if ( ! is_email( $email ) ) {
-			return new WP_Error( 'oidc_error', __( 'Invalid email address.', 'secure-oidc-login' ) );
+			return new WP_Error( 'oidc_error', __( 'Invalid email address.', 'secure-oidc-login' ), array( 'reason' => 'invalid_email' ) );
 		}
 
 		$username = $this->ensure_unique_username( $username );
@@ -280,7 +260,11 @@ class OIDC_User_Handler {
 		$user_id = wp_insert_user( $user_data );
 
 		if ( is_wp_error( $user_id ) ) {
-			return $user_id;
+			return new WP_Error(
+				'oidc_error',
+				__( 'Failed to create user account. Please contact the site administrator.', 'secure-oidc-login' ),
+				array( 'reason' => 'user_insert_failed' )
+			);
 		}
 
 		// Store OIDC metadata for future authentication
@@ -298,14 +282,6 @@ class OIDC_User_Handler {
 			// Without this metadata, the user cannot authenticate via OIDC on future logins
 			require_once ABSPATH . 'wp-admin/includes/user.php';
 			wp_delete_user( $user_id );
-
-			$error_msg = sprintf(
-				'Failed to store OIDC metadata for user (subject: %s, oidc_subject stored: %s, oidc_created stored: %s)',
-				$subject,
-				$subject_stored ? 'true' : 'false',
-				$created_stored ? 'true' : 'false'
-			);
-			error_log( '[Secure OIDC Login] ' . $error_msg );
 
 			return new WP_Error(
 				'oidc_metadata_storage_failed',
@@ -326,13 +302,6 @@ class OIDC_User_Handler {
 
 		// Handle edge case: user was deleted between creation and retrieval (race condition or hook interference)
 		if ( false === $user ) {
-			$error_msg = sprintf(
-				'User object not found after creation (user_id: %d, subject: %s). This may indicate a race condition or problematic action hook.',
-				$user_id,
-				$subject
-			);
-			error_log( '[Secure OIDC Login] ' . $error_msg );
-
 			return new WP_Error(
 				'oidc_user_retrieval_failed',
 				__( 'Failed to retrieve user account after creation. Please contact the site administrator.', 'secure-oidc-login' )
@@ -375,12 +344,7 @@ class OIDC_User_Handler {
 			// Log failures for debugging, but don't block authentication
 			// Profile updates are not critical - the user can still authenticate
 			if ( is_wp_error( $update_result ) ) {
-				$error_msg = sprintf(
-					'Failed to update user profile from OIDC claims (user_id: %d, error: %s)',
-					$user->ID,
-					$update_result->get_error_message()
-				);
-				error_log( '[Secure OIDC Login] ' . $error_msg );
+				error_log( '[Secure OIDC Login] profile_update_failed' );
 			}
 		}
 
@@ -485,7 +449,7 @@ class OIDC_User_Handler {
 		}
 
 		// Try the 'name' claim (full name)
-		if ( ! empty( $claims['name'] ) ) {
+		if ( isset( $claims['name'] ) && is_string( $claims['name'] ) && '' !== $claims['name'] ) {
 			return $claims['name'];
 		}
 
@@ -506,7 +470,38 @@ class OIDC_User_Handler {
 		if ( '' === $claim_name ) {
 			$claim_name = $default_claim;
 		}
-		return isset( $claims[ $claim_name ] ) ? $claims[ $claim_name ] : '';
+		$value = $claims[ $claim_name ] ?? null;
+		return is_string( $value ) ? $value : '';
+	}
+
+	/**
+	 * Validate that the mapped email claim is a string when present.
+	 *
+	 * Covers the configured (or default) email claim from either the ID token or
+	 * UserInfo. Absent values are left untouched; an explicit null or other
+	 * non-string value fails closed. Other profile claims are handled leniently
+	 * by get_claim_value() and display-name generation.
+	 *
+	 * @param array<string, mixed> $id_token_claims Claims from the ID token.
+	 * @param array<string, mixed> $userinfo        Claims from UserInfo.
+	 * @return WP_Error|null WP_Error for a non-string mapped email, or null when valid.
+	 */
+	private function validate_mapped_email( array $id_token_claims, array $userinfo ): ?WP_Error {
+		$email_claim = $this->get_setting( 'email_claim' );
+		if ( '' === $email_claim ) {
+			$email_claim = 'email';
+		}
+
+		foreach ( array( $id_token_claims, $userinfo ) as $source ) {
+			if ( array_key_exists( $email_claim, $source ) && ! is_string( $source[ $email_claim ] ) ) {
+				return new WP_Error(
+					'oidc_invalid_claim',
+					__( 'Authentication failed: identity claim has an invalid format.', 'secure-oidc-login' )
+				);
+			}
+		}
+
+		return null;
 	}
 
 	/**
@@ -539,7 +534,8 @@ class OIDC_User_Handler {
 
 		return new WP_Error(
 			'oidc_error',
-			__( 'Cannot link account: email address not verified by identity provider.', 'secure-oidc-login' )
+			__( 'Cannot link account: email address not verified by identity provider.', 'secure-oidc-login' ),
+			array( 'reason' => 'email_unverified' )
 		);
 	}
 

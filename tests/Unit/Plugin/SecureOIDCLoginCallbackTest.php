@@ -83,4 +83,33 @@ class SecureOIDCLoginCallbackTest extends OIDCTestCase
         yield 'override removed after discovery' => [true, null, 'issuer_mismatch', $stored, true];
         yield 'neither provider active' => [true, 'https://third.example.com', 'idp_error', $stored, true];
     }
+
+    /**
+     * The missing_state error redirect emits Cache-Control: no-store before wp_redirect.
+     */
+    public function testMissingStateRedirectEmitsNoStoreBeforeRedirect(): void
+    {
+        $_GET = [];
+        $_POST = [];
+        $headers = [];
+
+        \Patchwork\redefine('headers_sent', static fn(): bool => false);
+        \Patchwork\redefine('header', static function (string $header) use (&$headers): void {
+            $headers[] = $header;
+        });
+
+        Functions\stubs([
+            'wp_login_url' => 'https://login.example.test/wp-login.php',
+            'add_query_arg' => static fn($key, $value, $url) => "$url?$key=$value",
+            'wp_redirect' => static function (string $url) use (&$headers) {
+                throw new \RuntimeException($url . '|' . implode(',', $headers));
+            },
+        ]);
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage(
+            'https://login.example.test/wp-login.php?oidc_error=missing_state|Cache-Control: no-store'
+        );
+        Secure_OIDC_Login::get_instance()->handle_callback();
+    }
 }
