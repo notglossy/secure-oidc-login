@@ -2109,7 +2109,7 @@ class OIDCTokenRefreshTest extends OIDCTestCase
 
         [$owner, $log] = $this->captureErrorLog(fn () => $this->refresh->acquire_session_lock(123));
 
-        $this->assertNull($owner);
+        $this->assertFalse($owner);
         $this->assertNotSame('', trim($log));
         $this->assertStringContainsStringIgnoringCase('lock', $log);
         $this->assertStringNotContainsString($sentinel, $log);
@@ -2941,7 +2941,7 @@ class OIDCTokenRefreshTest extends OIDCTestCase
     public function testMissingDatabaseSessionLockIsSafeNoOp(): void
     {
         $GLOBALS['wpdb'] = null;
-        $this->assertNull($this->refresh->acquire_session_lock(123));
+        $this->assertFalse($this->refresh->acquire_session_lock(123));
         $this->refresh->release_session_lock(123, 'any-owner');
         $this->assertTrue(true);
     }
@@ -2959,7 +2959,7 @@ class OIDCTokenRefreshTest extends OIDCTestCase
 
         [$owner, $log] = $this->captureErrorLog(fn () => $this->refresh->acquire_session_lock(123));
 
-        $this->assertNull($owner);
+        $this->assertSame($expectsLog ? false : null, $owner);
         $this->assertSessionLockLog($log, $expectsLog);
     }
 

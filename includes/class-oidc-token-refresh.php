@@ -164,12 +164,12 @@ class OIDC_Token_Refresh {
 	 * Retries only on contention (0 affected rows), never on SQL failure.
 	 *
 	 * @param int $user_id The WordPress user ID.
-	 * @return string|null Unique owner token, or null if unavailable.
+	 * @return string|false|null Owner token on success, false on database failure, null on contention.
 	 */
-	public function acquire_session_lock( int $user_id ): ?string {
+	public function acquire_session_lock( int $user_id ): string|false|null {
 		global $wpdb;
 		if ( ! is_object( $wpdb ) || empty( $wpdb->options ) || ! method_exists( $wpdb, 'prepare' ) || ! method_exists( $wpdb, 'query' ) ) {
-			return null;
+			return false;
 		}
 
 		$key = self::REFRESH_LOCK_PREFIX . $user_id;
@@ -182,7 +182,7 @@ class OIDC_Token_Refresh {
 			$claimed = $this->insert_lock_claim( $key, $value );
 			if ( false === $claimed ) {
 				$this->log_lock_error( 'Session lock insert failed' );
-				return null;
+				return false;
 			}
 			if ( 1 === $claimed ) {
 				wp_cache_delete( $user_id, 'user_meta' );
@@ -202,7 +202,7 @@ class OIDC_Token_Refresh {
 			);
 			if ( false === $taken_over ) {
 				$this->log_lock_error( 'Session lock takeover failed' );
-				return null;
+				return false;
 			}
 			if ( 1 === $taken_over ) {
 				wp_cache_delete( $user_id, 'user_meta' );

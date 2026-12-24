@@ -611,6 +611,8 @@ After the callback's `state` and browser cookie have been verified, a failed cal
 - `missing_configuration`: the plugin has no issuer configured for ID token validation.
 - `token_expired`, `invalid_issuer`, `invalid_audience`, `missing_kid`: ID token expiry, issuer mismatch, audience mismatch, or a missing/empty JWT `kid` header.
 - `oidc_acr_missing` / `oidc_acr_mismatch` and `oidc_auth_time_missing` / `oidc_auth_time_exceeded`: the `acr` or `auth_time` requirements (such as Max Authentication Age) were not met.
+- `callback_rate_limited`: browser-verified sign-in callbacks from the same IP exceeded the attempt limit. Check whether users share an IP through a proxy or VPN.
+- `session_lock_busy`: another operation held the WordPress account's session lock. Retry sign-in; if it recurs, investigate overlapping sign-in, sign-out or session maintenance.
 - Provider OAuth error codes returned by the identity provider, such as `login_required`, `invalid_scope` or `access_denied`, when allowlisted.
 - `unknown` or `unknown_error`: an unrecognised or unmapped cause; other allowlisted codes may also appear.
 
