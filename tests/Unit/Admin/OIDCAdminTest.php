@@ -2793,6 +2793,54 @@ class OIDCAdminTest extends OIDCTestCase
     }
 
     /**
+     * Test admin outcome when releasing the reset lease fails transiently or persistently.
+     */
+    #[\PHPUnit\Framework\Attributes\TestWith([1, 5, 2])]
+    #[\PHPUnit\Framework\Attributes\TestWith([2, false, 2])]
+    public function testIdentityLinkResetReportsReleaseFailure(int $releaseFailures, int|false $expectedCount, int $expectedReleaseAttempts): void
+    {
+        $outcome = null;
+        $this->stubIdentityLinkReset();
+        $wpdb = new class extends \wpdb {
+            public int $release_failures = 0;
+
+            public int $release_attempts = 0;
+
+            /** @var array<int, string> */
+            public array $release_old_values = [];
+
+            public function query($q)
+            {
+                if (str_contains($q, 'AND option_value = %s')
+                    && !str_starts_with((string) ($this->last_args[0] ?? ''), 'reset:')) {
+                    $this->release_attempts++;
+                    $this->release_old_values[] = (string) ($this->last_args[2] ?? '');
+                    if ($this->release_failures > 0) {
+                        --$this->release_failures;
+                        return false;
+                    }
+                }
+                return parent::query($q);
+            }
+        };
+        $wpdb->var = '5';
+        $wpdb->col = ['1', '7'];
+        $wpdb->release_failures = $releaseFailures;
+        $GLOBALS['wpdb'] = $wpdb;
+        Functions\when('set_transient')->alias(function ($key, $value) use (&$outcome) {
+            $outcome = $value;
+            return true;
+        });
+        Functions\when('delete_metadata')->justReturn(true);
+
+        $this->assertSame('redirect', $this->runIdentityLinkReset());
+        $this->assertSame(['count' => $expectedCount], $outcome);
+        $this->assertSame($expectedReleaseAttempts, $wpdb->release_attempts);
+        $this->assertCount(1, array_unique($wpdb->release_old_values), 'Release retry compares the exact same owned claim');
+        $this->assertStringStartsWith('reset:', $wpdb->release_old_values[0]);
+    }
+
+    /**
      * Test links are kept, and failure reported, when stored data cannot be deleted.
      *
      * @dataProvider resetCleanupKeys

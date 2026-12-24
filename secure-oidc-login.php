@@ -979,14 +979,15 @@ class Secure_OIDC_Login {
 			return;
 		}
 
-		$login_error = '';
-		$log_context = '';
+		$login_error     = '';
+		$log_context     = '';
+		$new_subject_mid = null;
 		try {
 			// Find existing or create new WordPress user
-			$user = $this->user_handler->get_or_create_user( $id_token_claims, $userinfo );
+			$user = $this->user_handler->get_or_create_user( $id_token_claims, $userinfo, $writer, $new_subject_mid );
 
 			if ( is_wp_error( $user ) ) {
-				$login_error = 'user_provisioning_failed';
+				$login_error = 'session_expired' === $user->get_error_code() ? 'session_expired' : 'user_provisioning_failed';
 				$log_context = $user->get_error_message();
 			} else {
 				// SECURITY: Store tokens encrypted at rest to protect against database compromises.
@@ -1032,6 +1033,12 @@ class Secure_OIDC_Login {
 				if ( 'rate_limited' === $login_error ) {
 					$log_context = 'Session claim contended during sign-in.';
 				}
+			}
+
+			// Undo only a subject row newly inserted by this attempt; keep prior links,
+			// issuer metadata and accounts intact. Runs before end_write() releases the slot.
+			if ( 'session_expired' === $login_error && null !== $new_subject_mid ) {
+				delete_metadata_by_mid( 'user', $new_subject_mid );
 			}
 		} finally {
 			OIDC_Reset_Guard::end_write( $writer );
@@ -1126,7 +1133,31 @@ class Secure_OIDC_Login {
 			if ( ! OIDC_Reset_Guard::renew_write( $writer ) ) {
 				return 'session_expired';
 			}
-			wp_set_auth_cookie( $user_id, $remember );
+			$issued_token = '';
+			$capture      = static function ( $auth_cookie, $expire, $expiration, $cookie_user_id, $scheme, $token ) use ( $user_id, &$issued_token ): void {
+				if ( (int) $cookie_user_id === $user_id ) {
+					$issued_token = (string) $token;
+				}
+			};
+
+			add_action( 'set_auth_cookie', $capture, 10, 6 );
+			try {
+				wp_set_auth_cookie( $user_id, $remember );
+			} finally {
+				remove_action( 'set_auth_cookie', $capture, 10 );
+			}
+
+			// wp_set_auth_cookie() runs cookie filters and session creation hooks
+			// during which an identity reset may have retired this writer. Never
+			// leave a freshly issued browser session behind on a lost writer, and
+			// never destroy other sessions belonging to the user.
+			if ( ! OIDC_Reset_Guard::renew_write( $writer ) ) {
+				if ( '' !== $issued_token ) {
+					WP_Session_Tokens::get_instance( $user_id )->destroy( $issued_token );
+				}
+				wp_set_current_user( 0 );
+				return 'session_expired';
+			}
 			return '';
 		} finally {
 			$this->token_refresh->release_session_lock( $user_id, $owner );

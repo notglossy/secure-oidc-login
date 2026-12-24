@@ -280,6 +280,142 @@ class OIDCCallbackTest extends OIDCTestCase
         $this->assertSame([], $this->guardDb->liveWriters);
     }
 
+    public function testLostWriterAfterRememberFilterRollsBackNewSubjectByMidBeforeRelease(): void
+    {
+        $this->startFlow(1);
+        $this->prepareUserinfoStage();
+        $handler = $this->createMock(OIDC_User_Handler::class);
+        $handler->expects($this->once())->method('get_or_create_user')
+            ->willReturnCallback(function ($claims, $info, $writerArg = null, &$mid = null) {
+                $this->assertSame($this->getSampleClaims()['sub'], $claims['sub']);
+                $this->assertSame($this->getSampleUserInfo(), $info);
+                $this->assertIsString($writerArg);
+                $this->assertNotSame('', $writerArg);
+                $this->assertArrayHasKey('oidc_reset_writer_' . $writerArg, $this->guardDb->liveWriters);
+                $this->assertNull($mid);
+                $mid = 777;
+                return new WP_User(42, 'alice');
+            });
+        $this->setPluginProperty('user_handler', $handler);
+        $manager = $this->createMock(OIDC_Token_Manager::class);
+        $manager->expects($this->never())->method('store_tokens');
+        $this->setPluginProperty('token_manager', $manager);
+
+        \Brain\Monkey\Filters\expectApplied('secure_oidc_login_remember_user')->once()
+            ->andReturnUsing(function ($remember) {
+                $this->guardDb->liveWriters = [];
+                $this->guardDb->generation = 'new-generation';
+                return $remember;
+            });
+
+        Functions\expect('delete_metadata_by_mid')->once()->with('user', 777)
+            ->andReturnUsing(function ($type, $mid) {
+                $this->assertFalse($this->guardDb->writerReleased, 'Subject rollback must run before end_write().');
+                return true;
+            });
+        Functions\expect('delete_user_meta')->never();
+        Functions\expect('delete_metadata')->never();
+        Functions\expect('wp_set_auth_cookie')->never();
+
+        $this->assertRedirectError('session_expired');
+        $this->assertTrue($this->guardDb->writerReleased);
+    }
+
+    public function testLostWriterAfterRememberFilterDoesNotDeletePreExistingLinkWhenMidNull(): void
+    {
+        $this->startFlow(1);
+        $this->prepareUserinfoStage();
+        $handler = $this->createMock(OIDC_User_Handler::class);
+        $handler->expects($this->once())->method('get_or_create_user')
+            ->willReturnCallback(function ($claims, $info, $writerArg = null, &$mid = null) {
+                $this->assertIsString($writerArg);
+                $this->assertNull($mid);
+                return new WP_User(42, 'alice');
+            });
+        $this->setPluginProperty('user_handler', $handler);
+        $manager = $this->createMock(OIDC_Token_Manager::class);
+        $manager->expects($this->never())->method('store_tokens');
+        $this->setPluginProperty('token_manager', $manager);
+
+        \Brain\Monkey\Filters\expectApplied('secure_oidc_login_remember_user')->once()
+            ->andReturnUsing(function ($remember) {
+                $this->guardDb->liveWriters = [];
+                return $remember;
+            });
+
+        Functions\expect('delete_metadata_by_mid')->never();
+        Functions\expect('delete_user_meta')->never();
+        Functions\expect('delete_metadata')->never();
+        Functions\expect('wp_delete_user')->never();
+
+        $this->assertRedirectError('session_expired');
+        $this->assertTrue($this->guardDb->writerReleased);
+    }
+
+    public function testLostWriterDuringSessionCreationRollsBackNewSubjectMid(): void
+    {
+        $this->startFlow(1);
+        $this->prepareUserinfoStage();
+        $handler = $this->createMock(OIDC_User_Handler::class);
+        $handler->expects($this->once())->method('get_or_create_user')
+            ->willReturnCallback(function ($claims, $info, $writerArg = null, &$mid = null) {
+                $this->assertIsString($writerArg);
+                $mid = 888;
+                return new WP_User(42, 'alice');
+            });
+        $this->setPluginProperty('user_handler', $handler);
+        $manager = $this->createMock(OIDC_Token_Manager::class);
+        $manager->expects($this->once())->method('store_tokens')->willReturnCallback(function () {
+            $this->guardDb->liveWriters = [];
+            return true;
+        });
+        $this->setPluginProperty('token_manager', $manager);
+        $refresh = $this->createMock(OIDC_Token_Refresh::class);
+        $refresh->expects($this->once())->method('acquire_session_lock')->with(42)->willReturn('session-owner');
+        $refresh->expects($this->once())->method('release_session_lock')->with(42, 'session-owner');
+        $this->setPluginProperty('token_refresh', $refresh);
+
+        Functions\expect('delete_metadata_by_mid')->once()->with('user', 888)
+            ->andReturnUsing(function () {
+                $this->assertFalse($this->guardDb->writerReleased, 'Subject rollback must run before end_write().');
+                return true;
+            });
+        Functions\expect('wp_set_auth_cookie')->never();
+
+        $this->assertRedirectError('session_expired');
+        $this->assertTrue($this->guardDb->writerReleased);
+    }
+
+    public function testExpiredProvisioningMapsSessionExpiredAndRollsBackNewSubjectMid(): void
+    {
+        $this->startFlow(1);
+        $this->prepareUserinfoStage();
+        $handler = $this->createMock(OIDC_User_Handler::class);
+        $handler->expects($this->once())->method('get_or_create_user')
+            ->willReturnCallback(function ($claims, $info, $writerArg = null, &$mid = null) {
+                $this->assertIsString($writerArg);
+                $this->assertArrayHasKey('oidc_reset_writer_' . $writerArg, $this->guardDb->liveWriters);
+                $mid = 999;
+                return new WP_Error('session_expired', 'Identity reset in progress');
+            });
+        $this->setPluginProperty('user_handler', $handler);
+        $manager = $this->createMock(OIDC_Token_Manager::class);
+        $manager->expects($this->never())->method('store_tokens');
+        $this->setPluginProperty('token_manager', $manager);
+
+        Functions\expect('delete_metadata_by_mid')->once()->with('user', 999)
+            ->andReturnUsing(function () {
+                $this->assertFalse($this->guardDb->writerReleased, 'Subject rollback must run before end_write().');
+                return true;
+            });
+        Functions\expect('delete_user_meta')->never();
+        Functions\expect('wp_set_auth_cookie')->never();
+
+        $this->assertRedirectError('session_expired');
+        $this->assertTrue($this->guardDb->writerReleased);
+        $this->assertSame([], $this->guardDb->liveWriters);
+    }
+
     public function testSuccessfulLoginHoldsWriterThroughCookieAndReleasesBeforeRedirect(): void
     {
         $this->startFlow(1);
@@ -367,8 +503,11 @@ class OIDCCallbackTest extends OIDCTestCase
         $this->setPluginProperty('client', $client);
 
         Functions\stubs([
+            'do_action' => static fn() => null,
             'wp_set_current_user' => static fn() => null,
-            'wp_set_auth_cookie' => static fn() => null,
+            'wp_set_auth_cookie' => static function ($user_id) {
+                do_action('set_auth_cookie', 'cookie-value', time() + 3600, time() + 3600, $user_id, 'auth', 'callback-test-token');
+            },
             'delete_user_meta' => static fn() => true,
             'admin_url' => static fn() => 'https://example.com/wp-admin/',
             'wp_validate_redirect' => static fn($url, $fallback = '') => $url ?: $fallback,
@@ -421,6 +560,7 @@ class CallbackResetGuardWpdb
     public string $options = 'wp_options';
     public ?string $generation = '0';
     public bool $failWriterInsert = false;
+    public bool $writerReleased = false;
     public array $liveWriters = [];
     private array $args = [];
 
@@ -453,6 +593,9 @@ class CallbackResetGuardWpdb
         }
         if (str_starts_with($query, 'DELETE')) {
             $name = (string) $this->args[0];
+            if (str_starts_with($name, 'oidc_reset_writer_')) {
+                $this->writerReleased = true;
+            }
             unset($this->liveWriters[$name]);
             return 1;
         }

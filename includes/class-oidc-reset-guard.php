@@ -262,38 +262,54 @@ class OIDC_Reset_Guard {
 	 * Release a reset claim into a fresh idle generation, only for the exact owner.
 	 *
 	 * @param string $owner Handle returned by begin_reset().
-	 * @return void
+	 * @return bool True when the claim was released or verified no longer owned by this reset.
 	 */
-	public static function end_reset( string $owner ): void {
-		if ( ! self::has_database() ) {
-			return;
-		}
-		self::release_reset( $owner );
+	public static function end_reset( string $owner ): bool {
+		return self::release_reset( $owner );
 	}
 
 	/**
 	 * Atomically transition an exact owned claim back to a fresh idle generation.
 	 *
+	 * Retries one transient query failure with the exact same compare-and-swap,
+	 * keeps tracked ownership on persistent DB failure, and discards ownership
+	 * on 0 affected rows without touching a possible successor's claim.
+	 *
 	 * @param string $owner Reset owner handle.
-	 * @return void
+	 * @return bool False when release could not be confirmed due to DB failure.
 	 */
-	private static function release_reset( string $owner ): void {
+	private static function release_reset( string $owner ): bool {
+		if ( ! self::has_database() ) {
+			return false;
+		}
 		if ( ! isset( self::$claims[ $owner ] ) ) {
-			return;
+			return true;
 		}
 		global $wpdb;
 
-		$old = self::$claims[ $owner ];
-		unset( self::$claims[ $owner ] );
+		$old  = self::$claims[ $owner ];
+		$idle = bin2hex( random_bytes( 16 ) );
 
-		$wpdb->query(
-			$wpdb->prepare(
-				"UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s AND option_value = %s",
-				bin2hex( random_bytes( 16 ) ),
-				self::GEN_OPTION,
-				$old
-			)
-		);
+		$updated = false;
+		for ( $attempt = 0; $attempt < 2; $attempt++ ) {
+			$updated = $wpdb->query(
+				$wpdb->prepare(
+					"UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s AND option_value = %s",
+					$idle,
+					self::GEN_OPTION,
+					$old
+				)
+			);
+			if ( false !== $updated ) {
+				break;
+			}
+		}
+		if ( false === $updated ) {
+			return false;
+		}
+
+		unset( self::$claims[ $owner ] );
+		return true;
 	}
 
 	/**

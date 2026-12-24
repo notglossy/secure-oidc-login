@@ -1517,4 +1517,347 @@ class OIDCUserHandlerTest extends OIDCTestCase
         $this->assertInstanceOf(WP_Error::class, $result);
         $this->assertSame('oidc_metadata_storage_failed', $result->get_error_code());
     }
+
+    /**
+     * Install a minimal $wpdb drop-in stand-in whose query() outcome is driven by $onQuery.
+     */
+    private function installWriterWpdb(callable $onQuery): void
+    {
+        $wpdb = new class {
+            public string $options = 'wp_options';
+            public $onQuery = null;
+            public function prepare($query, ...$args) { return $query; }
+            public function get_var($query) { return '0'; }
+            public function query($query) { return ($this->onQuery)($query); }
+        };
+        $wpdb->onQuery = $onQuery;
+        $GLOBALS['wpdb'] = $wpdb;
+    }
+
+    /**
+     * Restore $wpdb after a writer-fence test.
+     */
+    private function restoreWpdb(?object $previous): void
+    {
+        if (null === $previous) {
+            unset($GLOBALS['wpdb']);
+        } else {
+            $GLOBALS['wpdb'] = $previous;
+        }
+    }
+
+    /**
+     * Existing-account linking must refuse to link when the writer is already lost.
+     */
+    public function testExistingUserLinkReturnsSessionExpiredWhenWriterAlreadyLost(): void
+    {
+        $claims = $this->getSampleClaims();
+        $existingUser = new WP_User(99, 'testuser', $claims['email']);
+        Functions\when('get_user_by')->alias(fn($field, $value) => 'email' === $field ? $existingUser : false);
+        Functions\expect('update_user_meta')->never();
+        Functions\expect('wp_delete_user')->never();
+
+        $previous = $GLOBALS['wpdb'] ?? null;
+        $this->installWriterWpdb(static fn() => 0);
+
+        try {
+            $mid = 777;
+            $result = $this->handler->get_or_create_user($claims, [], 'writer-handle', $mid);
+
+            $this->assertInstanceOf(WP_Error::class, $result);
+            $this->assertSame('session_expired', $result->get_error_code());
+            $this->assertNull($mid);
+        } finally {
+            $this->restoreWpdb($previous);
+        }
+    }
+
+    /**
+     * A stall inside wp_insert_user() hooks must stop before linking or deleting
+     * the new account once the writer is lost.
+     */
+    public function testNewUserReturnsSessionExpiredAfterInsertHooksStallWithoutLinkingOrDeleting(): void
+    {
+        $claims = $this->getSampleClaims();
+        $inserted = false;
+        Functions\when('is_email')->justReturn(true);
+        Functions\when('sanitize_user')->alias(fn($username) => $username);
+        Functions\when('wp_insert_user')->alias(function () use (&$inserted) {
+            $inserted = true;
+            return 55;
+        });
+        Functions\expect('update_user_meta')->never();
+        Functions\expect('wp_delete_user')->never();
+
+        $previous = $GLOBALS['wpdb'] ?? null;
+        $this->installWriterWpdb(static function () use (&$inserted) { return $inserted ? 0 : 1; });
+
+        try {
+            $mid = null;
+            $result = $this->handler->get_or_create_user($claims, [], 'writer-handle', $mid);
+
+            $this->assertInstanceOf(WP_Error::class, $result);
+            $this->assertSame('session_expired', $result->get_error_code());
+            $this->assertNull($mid);
+        } finally {
+            $this->restoreWpdb($previous);
+        }
+    }
+
+    /**
+     * Losing the writer after the issuer write (mid-link) returns session_expired
+     * and never writes the authoritative subject row.
+     */
+    public function testExistingUserMidLinkWriterLossReturnsSessionExpiredWithoutSubjectLink(): void
+    {
+        $claims = $this->getSampleClaims();
+        $existingUser = new WP_User(99, 'testuser', $claims['email']);
+        Functions\when('get_user_by')->alias(fn($field, $value) => 'email' === $field ? $existingUser : false);
+
+        $issuer_written = false;
+        $written = [];
+        Functions\when('get_user_meta')->justReturn('');
+        Functions\when('update_user_meta')->alias(function ($user_id, $key) use (&$written, &$issuer_written) {
+            $written[] = $key;
+            if ('oidc_issuer' === $key) {
+                $issuer_written = true;
+            }
+            return true;
+        });
+        Functions\expect('wp_delete_user')->never();
+
+        $previous = $GLOBALS['wpdb'] ?? null;
+        $this->installWriterWpdb(static function () use (&$issuer_written) { return $issuer_written ? 0 : 1; });
+
+        try {
+            $mid = null;
+            $result = $this->handler->get_or_create_user($claims, [], 'writer-handle', $mid);
+
+            $this->assertInstanceOf(WP_Error::class, $result);
+            $this->assertSame('session_expired', $result->get_error_code());
+            $this->assertSame(['oidc_issuer'], $written);
+            $this->assertNull($mid);
+        } finally {
+            $this->restoreWpdb($previous);
+        }
+    }
+
+    /**
+     * Losing the writer mid-link while creating a new user must return
+     * session_expired without deleting the account or a replacement.
+     */
+    public function testNewUserMidLinkWriterLossReturnsSessionExpiredWithoutDeletingAccount(): void
+    {
+        $claims = $this->getSampleClaims();
+        Functions\when('is_email')->justReturn(true);
+        Functions\when('sanitize_user')->alias(fn($username) => $username);
+        Functions\when('wp_insert_user')->justReturn(55);
+        Functions\when('get_user_by')->alias(
+            fn($field, $value) => 'ID' === $field && 55 === $value ? new WP_User(55, 'newuser', $claims['email']) : false
+        );
+
+        $issuer_written = false;
+        $written = [];
+        Functions\when('get_user_meta')->justReturn('');
+        Functions\when('update_user_meta')->alias(function ($user_id, $key) use (&$written, &$issuer_written) {
+            $written[] = $key;
+            if ('oidc_issuer' === $key) {
+                $issuer_written = true;
+            }
+            return true;
+        });
+        Functions\expect('wp_delete_user')->never();
+
+        $previous = $GLOBALS['wpdb'] ?? null;
+        $this->installWriterWpdb(static function () use (&$issuer_written) { return $issuer_written ? 0 : 1; });
+
+        try {
+            $mid = null;
+            $result = $this->handler->get_or_create_user($claims, [], 'writer-handle', $mid);
+
+            $this->assertInstanceOf(WP_Error::class, $result);
+            $this->assertSame('session_expired', $result->get_error_code());
+            $this->assertSame(['oidc_issuer'], $written);
+            $this->assertNull($mid);
+        } finally {
+            $this->restoreWpdb($previous);
+        }
+    }
+
+    /**
+     * $new_subject_mid receives only an actual inserted meta ID from link_subject(),
+     * never true from an update or an idempotent no-op re-link.
+     *
+     * @dataProvider subjectMidProvider
+     */
+    public function testNewSubjectMidTracksOnlyInsertedMetaId(bool $idempotent, ?int $expectedMid): void
+    {
+        $claims = $this->getSampleClaims();
+        $existingUser = new WP_User(99, 'testuser', $claims['email']);
+        Functions\when('get_user_by')->alias(fn($field, $value) => 'email' === $field ? $existingUser : false);
+
+        if ($idempotent) {
+            // Unchanged subject/issuer: update_user_meta() reports false, readback matches.
+            Functions\when('get_user_meta')->alias(
+                fn($user_id, $key) => 'oidc_subject' === $key ? $claims['sub'] : ( 'oidc_issuer' === $key ? $claims['iss'] : '' )
+            );
+            Functions\when('update_user_meta')->justReturn(false);
+        } else {
+            Functions\when('get_user_meta')->justReturn('');
+            Functions\when('update_user_meta')->alias(
+                fn($user_id, $key) => 'oidc_subject' === $key ? 4321 : true
+            );
+        }
+
+        $previous = $GLOBALS['wpdb'] ?? null;
+        $this->installWriterWpdb(static fn() => 1);
+
+        try {
+            $mid = null;
+            $result = $this->handler->get_or_create_user($claims, [], 'writer-handle', $mid);
+
+            $this->assertInstanceOf(WP_User::class, $result);
+            $this->assertSame($expectedMid, $mid);
+        } finally {
+            $this->restoreWpdb($previous);
+        }
+    }
+
+    /**
+     * A successful new-account creation passes through a real integer subject
+     * meta ID returned by link_subject() (create_user() line 328).
+     */
+    public function testNewAccountReceivesRealIntegerSubjectMid(): void
+    {
+        $claims = $this->getSampleClaims();
+        $newUser = new WP_User(55, 'newuser', $claims['email']);
+        Functions\when('is_email')->justReturn(true);
+        Functions\when('sanitize_user')->alias(fn($username) => $username);
+        Functions\when('wp_insert_user')->justReturn(55);
+        Functions\when('get_user_by')->alias(
+            fn($field, $value) => 'ID' === $field && 55 === $value ? $newUser : false
+        );
+
+        Functions\when('get_user_meta')->justReturn('');
+        Functions\when('update_user_meta')->alias(
+            fn($user_id, $key) => 'oidc_subject' === $key ? 8765 : true
+        );
+        Functions\expect('wp_delete_user')->never();
+
+        $previous = $GLOBALS['wpdb'] ?? null;
+        $this->installWriterWpdb(static fn() => 1);
+
+        try {
+            $mid = null;
+            $result = $this->handler->get_or_create_user($claims, [], 'writer-handle', $mid);
+
+            $this->assertInstanceOf(WP_User::class, $result);
+            $this->assertSame(55, $result->ID);
+            $this->assertSame(8765, $mid);
+        } finally {
+            $this->restoreWpdb($previous);
+        }
+    }
+
+    /**
+     * Losing the writer inside the authoritative subject meta hook (after it
+     * returns an inserted meta ID) must stop before the oidc_created write,
+     * return session_expired and report the inserted mid for caller rollback
+     * without deleting the new account.
+     */
+    public function testNewUserWriterLossInSubjectHookReturnsSessionExpiredWithMidWithoutCreatedWrite(): void
+    {
+        $claims = $this->getSampleClaims();
+        Functions\when('is_email')->justReturn(true);
+        Functions\when('sanitize_user')->alias(fn($username) => $username);
+        Functions\when('wp_insert_user')->justReturn(55);
+        Functions\when('get_user_by')->alias(
+            fn($field, $value) => 'ID' === $field && 55 === $value ? new WP_User(55, 'newuser', $claims['email']) : false
+        );
+
+        $subject_written = false;
+        $written = [];
+        Functions\when('get_user_meta')->justReturn('');
+        Functions\when('update_user_meta')->alias(function ($user_id, $key) use (&$written, &$subject_written) {
+            $written[] = $key;
+            if ('oidc_subject' === $key) {
+                $subject_written = true;
+                return 8765;
+            }
+            return true;
+        });
+        Functions\expect('wp_delete_user')->never();
+
+        $previous = $GLOBALS['wpdb'] ?? null;
+        $this->installWriterWpdb(static function () use (&$subject_written) { return $subject_written ? 0 : 1; });
+
+        try {
+            $mid = null;
+            $result = $this->handler->get_or_create_user($claims, [], 'writer-handle', $mid);
+
+            $this->assertInstanceOf(WP_Error::class, $result);
+            $this->assertSame('session_expired', $result->get_error_code());
+            $this->assertSame(8765, $mid);
+            $this->assertContains('oidc_subject', $written);
+            $this->assertNotContains('oidc_created', $written);
+        } finally {
+            $this->restoreWpdb($previous);
+        }
+    }
+
+    /**
+     * Losing the writer during a failed oidc_created write (after subject link
+     * inserted a meta ID) must return session_expired with that mid for caller
+     * rollback and never delete the account.
+     */
+    public function testNewUserWriterLossInFailedCreatedHookReturnsSessionExpiredWithMid(): void
+    {
+        $claims = $this->getSampleClaims();
+        Functions\when('is_email')->justReturn(true);
+        Functions\when('sanitize_user')->alias(fn($username) => $username);
+        Functions\when('wp_insert_user')->justReturn(55);
+        Functions\when('get_user_by')->alias(
+            fn($field, $value) => 'ID' === $field && 55 === $value ? new WP_User(55, 'newuser', $claims['email']) : false
+        );
+
+        $created_attempted = false;
+        Functions\when('get_user_meta')->justReturn('');
+        Functions\when('update_user_meta')->alias(function ($user_id, $key) use (&$created_attempted) {
+            if ('oidc_subject' === $key) {
+                return 8765;
+            }
+            if ('oidc_created' === $key) {
+                $created_attempted = true;
+                return false;
+            }
+            return true;
+        });
+        Functions\expect('wp_delete_user')->never();
+
+        $previous = $GLOBALS['wpdb'] ?? null;
+        $this->installWriterWpdb(static function () use (&$created_attempted) { return $created_attempted ? 0 : 1; });
+
+        try {
+            $mid = null;
+            $result = $this->handler->get_or_create_user($claims, [], 'writer-handle', $mid);
+
+            $this->assertInstanceOf(WP_Error::class, $result);
+            $this->assertSame('session_expired', $result->get_error_code());
+            $this->assertSame(8765, $mid);
+            $this->assertTrue($created_attempted);
+        } finally {
+            $this->restoreWpdb($previous);
+        }
+    }
+
+    /**
+     * @return array<string, array{bool, int|null}>
+     */
+    public static function subjectMidProvider(): array
+    {
+        return [
+            'inserted meta row returns meta ID' => [false, 4321],
+            'idempotent no-op returns null' => [true, null],
+        ];
+    }
 }

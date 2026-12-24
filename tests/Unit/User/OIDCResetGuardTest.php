@@ -35,6 +35,7 @@ class ResetGuardFakeWpdb
     public bool $fail_insert = false;
     public bool $zero_insert = false;
     public bool $fail_update = false;
+    public int $update_failures_remaining = 0;
     public bool $fail_generation = false;
     public bool $override_count = false;
     public mixed $count_value = '0';
@@ -87,6 +88,10 @@ class ResetGuardFakeWpdb
         }
 
         if (str_starts_with($sql, 'UPDATE')) {
+            if ($this->update_failures_remaining > 0) {
+                --$this->update_failures_remaining;
+                return false;
+            }
             if ($this->fail_update) {
                 return false;
             }
@@ -478,5 +483,97 @@ class OIDCResetGuardTest extends OIDCTestCase
         OIDC_Reset_Guard::end_write('anything');
         OIDC_Reset_Guard::end_reset('anything');
         $this->addToAssertionCount(1);
+    }
+
+    /**
+     * @return array<int, array{method: string, sql: string, args: array}>
+     */
+    private function releaseCalls(): array
+    {
+        return array_values(array_filter(
+            $this->db->calls,
+            static fn(array $call): bool => $call['method'] === 'query'
+                && str_starts_with($call['sql'], 'UPDATE')
+                && str_contains($call['sql'], 'AND option_value = %s')
+                && !str_starts_with((string) ($call['args'][0] ?? ''), 'reset:')
+        ));
+    }
+
+    public function test_end_reset_retries_transient_failure_once_with_same_claim(): void
+    {
+        $owner = OIDC_Reset_Guard::begin_reset();
+        $this->assertIsString($owner);
+        $claim = $this->db->rows['oidc_reset_generation'];
+        $this->db->update_failures_remaining = 1;
+
+        $this->assertTrue(OIDC_Reset_Guard::end_reset($owner));
+        $calls = $this->releaseCalls();
+        $this->assertCount(2, $calls);
+        $this->assertSame($calls[0]['sql'], $calls[1]['sql']);
+        $this->assertSame($claim, $calls[0]['args'][2]);
+        $this->assertSame($claim, $calls[1]['args'][2], 'Retry compares against the exact same owned claim');
+        $this->assertMatchesRegularExpression('/^[0-9a-f]{32}$/', $this->db->rows['oidc_reset_generation']);
+
+        // Ownership was discarded after release: a second end_reset is a no-op.
+        $this->assertTrue(OIDC_Reset_Guard::end_reset($owner));
+        $this->assertCount(2, $this->releaseCalls());
+    }
+
+    public function test_end_reset_persistent_failure_retains_ownership_until_db_recovers(): void
+    {
+        $owner = OIDC_Reset_Guard::begin_reset();
+        $this->assertIsString($owner);
+        $claim = $this->db->rows['oidc_reset_generation'];
+        $this->db->fail_update = true;
+
+        $this->assertFalse(OIDC_Reset_Guard::end_reset($owner));
+        $this->assertCount(2, $this->releaseCalls(), 'Persistent failure retries exactly once');
+        $this->assertSame($claim, $this->db->rows['oidc_reset_generation'], 'Durable claim remains when release UPDATE fails');
+
+        // Ownership was retained in memory, so release succeeds once DB recovers.
+        $this->db->fail_update = false;
+        $this->assertTrue(OIDC_Reset_Guard::end_reset($owner));
+        $calls = $this->releaseCalls();
+        $this->assertCount(3, $calls);
+        $this->assertSame($claim, $calls[2]['args'][2]);
+        $this->assertMatchesRegularExpression('/^[0-9a-f]{32}$/', $this->db->rows['oidc_reset_generation']);
+    }
+
+    public function test_end_reset_unmatched_claim_discards_ownership_without_retry_or_touching_successor(): void
+    {
+        $owner = OIDC_Reset_Guard::begin_reset();
+        $this->assertIsString($owner);
+        $successor = 'reset:' . (time() + 600) . ':successor:nonce';
+        $this->db->rows['oidc_reset_generation'] = $successor;
+
+        $this->assertTrue(OIDC_Reset_Guard::end_reset($owner));
+        $this->assertCount(1, $this->releaseCalls(), 'Unmatched CAS (0 rows) must not be retried');
+        $this->assertSame($successor, $this->db->rows['oidc_reset_generation'], 'Successor claim is never disturbed');
+        $this->assertTrue(OIDC_Reset_Guard::end_reset($owner));
+        $this->assertCount(1, $this->releaseCalls(), 'Ownership was discarded after confirmed ownership loss');
+    }
+
+    public function test_end_reset_without_database_returns_false_and_keeps_claim(): void
+    {
+        $owner = OIDC_Reset_Guard::begin_reset();
+        $this->assertIsString($owner);
+        $GLOBALS['wpdb'] = null;
+
+        $this->assertFalse(OIDC_Reset_Guard::end_reset($owner));
+
+        $GLOBALS['wpdb'] = $this->db;
+        $this->assertTrue(OIDC_Reset_Guard::end_reset($owner));
+        $this->assertCount(1, $this->releaseCalls());
+    }
+
+    public function test_busy_reset_abort_uses_same_retrying_release_logic(): void
+    {
+        $this->db->override_count = true;
+        $this->db->count_value = '2';
+        $this->db->update_failures_remaining = 1;
+
+        $this->assertNull(OIDC_Reset_Guard::begin_reset());
+        $this->assertCount(2, $this->releaseCalls(), 'Busy abort release retries one transient failure');
+        $this->assertMatchesRegularExpression('/^[0-9a-f]{32}$/', $this->db->rows['oidc_reset_generation']);
     }
 }

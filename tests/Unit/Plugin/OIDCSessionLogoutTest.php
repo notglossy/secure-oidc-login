@@ -54,6 +54,8 @@ class OIDCSessionLogoutTest extends OIDCTestCase
         Functions\when('get_current_user_id')->justReturn(42);
         Functions\when('wp_salt')->justReturn('test-salt-value-for-unit-testing');
         Functions\when('wp_cache_delete')->justReturn(true);
+        Functions\when('add_action')->justReturn(true);
+        Functions\when('remove_action')->justReturn(true);
         Functions\when('get_user_meta')->alias(fn($id, $key) => $this->meta[$id][$key] ?? '');
         Functions\when('update_user_meta')->alias(function ($id, $key, $value) {
             $this->meta[$id][$key] = $value;
@@ -427,6 +429,133 @@ class OIDCSessionLogoutTest extends OIDCTestCase
         $this->assertSame($before, $this->meta[42], 'Failed store must not delete prior refresh credentials');
         $this->assertSame('refresh_token_value', $this->manager->get_refresh_token(42));
         fclose($log);
+    }
+
+    public function testLoginWriterLossAfterCookieDestroysOnlyIssuedSessionAndClearsCurrentUser(): void
+    {
+        $this->stubActionBus();
+        $db = $this->useWriterControlledWpdb();
+        WP_Session_Tokens::$sessions[42]['prior-session'] = ['expiration' => time() + 3600];
+        WP_Session_Tokens::$sessions[7]['other-user-session'] = ['expiration' => time() + 3600];
+
+        $held = false;
+        $refresh = Mockery::mock(OIDC_Token_Refresh::class);
+        $refresh->shouldReceive('acquire_session_lock')->once()->with(42)->andReturnUsing(function () use (&$held) {
+            $held = true;
+            return 'owner-cookie-loss';
+        });
+        $refresh->shouldReceive('release_session_lock')->once()->with(42, 'owner-cookie-loss')
+            ->andReturnUsing(function () use (&$held) {
+                $this->assertSame([], WP_Session_Tokens::$destroyed_user_ids);
+                $held = false;
+            });
+        $this->setTokenRefresh($refresh);
+
+        $currentUsers = [];
+        Functions\when('wp_set_current_user')->alias(function ($id) use (&$currentUsers) {
+            $currentUsers[] = $id;
+        });
+        Functions\when('wp_set_auth_cookie')->alias(function ($id, $remember) use ($db) {
+            $this->assertSame(42, $id);
+            $this->assertFalse($remember, 'Remember flag must pass through unchanged');
+            WP_Session_Tokens::$sessions[42]['issued-token'] = ['expiration' => time() + 3600];
+            do_action('set_auth_cookie', 'auth-cookie-value', time() + 3600, time() + 3600, 42, 'auth', 'issued-token');
+            // A hook issuing a cookie for someone else must not overwrite capture.
+            do_action('set_auth_cookie', 'foreign-cookie', time() + 3600, time() + 3600, 99, 'auth', 'foreign-token');
+            // Simulate a reset completing during cookie issuance (writer row gone).
+            $db->drop_writer_updates = true;
+            return true;
+        });
+
+        $log = tmpfile();
+        ini_set('error_log', stream_get_meta_data($log)['uri']);
+        $result = $this->invokeEstablishLoginSession(['access_token' => 'new-access'], false);
+        $logContents = stream_get_contents($log);
+        ini_set('error_log', '');
+        fclose($log);
+
+        $this->assertSame('session_expired', $result);
+        $this->assertFalse($held, 'Session lock must still be released after rollback');
+        $this->assertSame([42, 0], $currentUsers);
+        $this->assertSame([['user_id' => 42, 'token' => 'issued-token']], WP_Session_Tokens::$destroyed_tokens);
+        $this->assertSame([], WP_Session_Tokens::$destroyed_user_ids, 'Other sessions must never be wiped');
+        $this->assertArrayHasKey('prior-session', WP_Session_Tokens::$sessions[42]);
+        $this->assertArrayNotHasKey('issued-token', WP_Session_Tokens::$sessions[42]);
+        $this->assertArrayHasKey('other-user-session', WP_Session_Tokens::$sessions[7]);
+        $this->assertSame([], $this->actionListeners['set_auth_cookie'] ?? []);
+        $this->assertIsString($logContents);
+        $this->assertStringNotContainsString('issued-token', $logContents);
+    }
+
+    public function testLoginCookieListenerRemovedOnSuccessAndCurrentUserKept(): void
+    {
+        $this->stubActionBus();
+        $this->useWriterControlledWpdb();
+
+        $currentUsers = [];
+        Functions\when('wp_set_current_user')->alias(function ($id) use (&$currentUsers) {
+            $currentUsers[] = $id;
+        });
+        Functions\when('wp_set_auth_cookie')->alias(function ($id, $remember) {
+            $this->assertTrue($remember);
+            do_action('set_auth_cookie', 'auth-cookie-value', time() + 3600, time() + 3600, $id, 'auth', 'session-token-abc');
+            return true;
+        });
+
+        $result = $this->invokeEstablishLoginSession(['access_token' => 'new-access']);
+
+        $this->assertSame('', $result);
+        $this->assertSame([42], $currentUsers);
+        $this->assertSame([], WP_Session_Tokens::$destroyed_tokens);
+        $this->assertSame([], $this->actionListeners['set_auth_cookie'] ?? []);
+    }
+
+    public function testLoginCookieListenerRemovedWhenCookieIssuanceThrows(): void
+    {
+        $this->stubActionBus();
+        $held = false;
+        $refresh = Mockery::mock(OIDC_Token_Refresh::class);
+        $refresh->shouldReceive('acquire_session_lock')->once()->with(42)->andReturnUsing(function () use (&$held) {
+            $held = true;
+            return 'owner-cookie-throw';
+        });
+        $refresh->shouldReceive('release_session_lock')->once()->with(42, 'owner-cookie-throw')
+            ->andReturnUsing(function () use (&$held) {
+                $held = false;
+            });
+        $this->setTokenRefresh($refresh);
+
+        Functions\when('wp_set_current_user')->justReturn(null);
+        Functions\when('wp_set_auth_cookie')->alias(function () {
+            throw new RuntimeException('cookie issuance interrupted');
+        });
+
+        try {
+            $this->invokeEstablishLoginSession(['access_token' => 'new-access']);
+            $this->fail('Expected cookie issuance exception');
+        } catch (RuntimeException $exception) {
+            $this->assertSame('cookie issuance interrupted', $exception->getMessage());
+        }
+
+        $this->assertFalse($held);
+        $this->assertSame([], $this->actionListeners['set_auth_cookie'] ?? []);
+    }
+
+    private function useWriterControlledWpdb(): object
+    {
+        $db = new class extends \wpdb {
+            public bool $drop_writer_updates = false;
+
+            public function query($q)
+            {
+                if ($this->drop_writer_updates && str_starts_with((string) $q, 'UPDATE')) {
+                    return 0;
+                }
+                return parent::query($q);
+            }
+        };
+        $GLOBALS['wpdb'] = $db;
+        return $db;
     }
 
     public function testLastOrdinaryLogoutClearsPartialTokenLeftovers(): void

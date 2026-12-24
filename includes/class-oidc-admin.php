@@ -210,10 +210,12 @@ class OIDC_Admin {
 				return false;
 			}
 
-			return OIDC_User_Index::unlink_all_users();
+			$count = OIDC_User_Index::unlink_all_users();
 		} finally {
-			OIDC_Reset_Guard::end_reset( $owner );
+			$released = OIDC_Reset_Guard::end_reset( $owner );
 		}
+
+		return ( $released && false !== $count ) ? $count : false;
 	}
 
 	/**

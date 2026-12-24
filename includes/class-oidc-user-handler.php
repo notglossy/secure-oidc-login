@@ -49,9 +49,13 @@ class OIDC_User_Handler {
 	 *
 	 * @param array<string, mixed> $id_token_claims Claims from the ID token.
 	 * @param array<string, mixed> $userinfo        Additional claims from userinfo endpoint.
+	 * @param string|null          $writer          Identity reset writer handle, if held.
+	 * @param int|null             $new_subject_mid Set to the subject meta ID when a new row was inserted.
 	 * @return WP_User|WP_Error WordPress user object or error.
 	 */
-	public function get_or_create_user( array $id_token_claims, array $userinfo = array() ): WP_User|WP_Error {
+	public function get_or_create_user( array $id_token_claims, array $userinfo = array(), ?string $writer = null, ?int &$new_subject_mid = null ): WP_User|WP_Error {
+		$new_subject_mid = null;
+
 		// SECURITY: Validate sub claim consistency per OIDC Core spec §5.3.4.
 		// The ID token's sub was cryptographically verified via JWT signature, but the
 		// UserInfo response is only authenticated by the bearer access token. If the
@@ -172,12 +176,29 @@ class OIDC_User_Handler {
 					);
 				}
 
+				// Renew before linking: prior lookups and checks may have stalled.
+				if ( null !== $writer && ! OIDC_Reset_Guard::renew_write( $writer ) ) {
+					return new WP_Error(
+						'session_expired',
+						__( 'Login session expired. Please try again.', 'secure-oidc-login' )
+					);
+				}
+
 				// Link this WordPress account to the OIDC identity
 				// CRITICAL: If metadata storage fails, authentication should fail
 				// Without the oidc_subject link, future logins will fail or create duplicate accounts
-				$subject_stored = OIDC_User_Index::link_subject( $user->ID, $subject, $issuer );
+				$subject_stored = OIDC_User_Index::link_subject( $user->ID, $subject, $issuer, $writer );
 
 				if ( false === $subject_stored ) {
+					// link_subject() returns false when its mid-link renewal fails;
+					// never report that as a storage failure or leave a link behind.
+					if ( null !== $writer && ! OIDC_Reset_Guard::renew_write( $writer ) ) {
+						return new WP_Error(
+							'session_expired',
+							__( 'Login session expired. Please try again.', 'secure-oidc-login' )
+						);
+					}
+
 					$error_msg = sprintf(
 						'Failed to link OIDC identity to existing user (user_id: %d, email: %s, subject: %s)',
 						$user->ID,
@@ -192,6 +213,10 @@ class OIDC_User_Handler {
 					);
 				}
 
+				if ( is_int( $subject_stored ) ) {
+					$new_subject_mid = $subject_stored;
+				}
+
 				$this->update_user_from_claims( $user, $claims );
 				return $user;
 			}
@@ -202,7 +227,7 @@ class OIDC_User_Handler {
 			return new WP_Error( 'oidc_error', __( 'User does not exist and automatic user creation is disabled.', 'secure-oidc-login' ) );
 		}
 
-		return $this->create_user( $subject, $issuer, $claims );
+		return $this->create_user( $subject, $issuer, $claims, $writer, $new_subject_mid );
 	}
 
 	/**
@@ -244,10 +269,12 @@ class OIDC_User_Handler {
 	 *
 	 * @param string $subject The OIDC subject identifier.
 	 * @param string $issuer  The validated iss claim value.
-	 * @param array<string, mixed>  $claims  The merged OIDC claims.
+	 * @param array<string, mixed> $claims  The merged OIDC claims.
+	 * @param string|null          $writer  Identity reset writer handle, if held.
+	 * @param int|null             $new_subject_mid Set to the subject meta ID when a new row was inserted.
 	 * @return WP_User|WP_Error New user object or error.
 	 */
-	private function create_user( string $subject, string $issuer, array $claims ): WP_User|WP_Error {
+	private function create_user( string $subject, string $issuer, array $claims, ?string $writer = null, ?int &$new_subject_mid = null ): WP_User|WP_Error {
 		$username = $this->generate_username( $claims );
 		$email    = $this->get_claim_value( $claims, 'email_claim', 'email' );
 
@@ -283,9 +310,30 @@ class OIDC_User_Handler {
 			return $user_id;
 		}
 
+		// wp_insert_user() runs registration hooks that can stall past a reset.
+		// Renew before linking the new account; on a lost writer leave the
+		// unlinked account in place for the callback/reset path rather than
+		// deleting an account a concurrent flow may already be using.
+		if ( null !== $writer && ! OIDC_Reset_Guard::renew_write( $writer ) ) {
+			return new WP_Error(
+				'session_expired',
+				__( 'Login session expired. Please try again.', 'secure-oidc-login' )
+			);
+		}
+
 		// Store OIDC metadata for future authentication
 		// CRITICAL: If metadata storage fails, delete the user to prevent orphaned accounts
-		$subject_stored = OIDC_User_Index::link_subject( $user_id, $subject, $issuer );
+		$subject_stored = OIDC_User_Index::link_subject( $user_id, $subject, $issuer, $writer );
+		if ( is_int( $subject_stored ) ) {
+			$new_subject_mid = $subject_stored;
+		}
+
+		// link_subject() may have stalled past the lease; check the writer before
+		// writing oidc_created (or deleting) even when link_subject() returned false.
+		if ( null !== $writer && ! OIDC_Reset_Guard::renew_write( $writer ) ) {
+			return $this->session_expired_error();
+		}
+
 		$created_stored = update_user_meta( $user_id, 'oidc_created', true );
 
 		// update_user_meta() returns false on failure and on no-op; confirm the value is stored.
@@ -294,6 +342,12 @@ class OIDC_User_Handler {
 		}
 
 		if ( false === $subject_stored || false === $created_stored ) {
+			// A lost writer during oidc_created storage is not a metadata failure:
+			// never delete the account (or a replacement created by a reset).
+			if ( null !== $writer && ! OIDC_Reset_Guard::renew_write( $writer ) ) {
+				return $this->session_expired_error();
+			}
+
 			// Rollback: Delete the user we just created since OIDC metadata couldn't be stored
 			// Without this metadata, the user cannot authenticate via OIDC on future logins
 			require_once ABSPATH . 'wp-admin/includes/user.php';
@@ -340,6 +394,18 @@ class OIDC_User_Handler {
 		}
 
 		return $user;
+	}
+
+	/**
+	 * Build the error returned when the identity-reset writer lease is lost.
+	 *
+	 * @return WP_Error Session expired error.
+	 */
+	private function session_expired_error(): WP_Error {
+		return new WP_Error(
+			'session_expired',
+			__( 'Login session expired. Please try again.', 'secure-oidc-login' )
+		);
 	}
 
 	/**

@@ -62,7 +62,21 @@ if (!class_exists('WP_Session_Tokens')) {
             return array_values(self::$sessions[$this->user_id] ?? []);
         }
 
+        /** @var array<int, array{user_id: int, token: string}> Individual tokens destroyed via destroy(). */
+        public static array $destroyed_tokens = [];
+
         public static ?int $failed_destroy_user = null;
+
+        /**
+         * Destroy exactly one session token for this user.
+         *
+         * @param string $token Session token to destroy.
+         */
+        public function destroy(string $token): void
+        {
+            self::$destroyed_tokens[] = ['user_id' => $this->user_id, 'token' => $token];
+            unset(self::$sessions[$this->user_id][$token]);
+        }
 
         /**
          * Record that all sessions for this user were destroyed.
@@ -82,6 +96,7 @@ if (!class_exists('WP_Session_Tokens')) {
         {
             self::$failed_destroy_user = null;
             self::$destroyed_user_ids = [];
+            self::$destroyed_tokens = [];
             self::$sessions = [];
         }
     }

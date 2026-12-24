@@ -348,6 +348,81 @@ class OIDCUserIndexTest extends OIDCTestCase
     }
 
     /**
+     * A stall in issuer metadata hooks that outlives the writer must stop
+     * link_subject() before the authoritative subject row is written.
+     */
+    public function testLinkSubjectAbortsBeforeSubjectWriteWhenWriterLostAfterIssuerHooks(): void
+    {
+        $wpdb = new class {
+            public string $options = 'wp_options';
+            public bool $issuer_written = false;
+            public function prepare($query, ...$args) { return $query; }
+            public function get_var($query) { return '0'; }
+            public function query($query) { return $this->issuer_written ? 0 : 1; }
+        };
+        $previous_wpdb = $GLOBALS['wpdb'] ?? null;
+        $GLOBALS['wpdb'] = $wpdb;
+
+        $written = [];
+        try {
+            Functions\when('get_user_meta')->justReturn('');
+            Functions\when('update_user_meta')->alias(function ($user_id, $key) use (&$written, $wpdb) {
+                $written[] = $key;
+                if ('oidc_issuer' === $key) {
+                    $wpdb->issuer_written = true;
+                }
+                return true;
+            });
+
+            $result = OIDC_User_Index::link_subject(42, 'user-123-abc', self::ISSUER, 'writer-handle');
+
+            $this->assertFalse($result);
+            $this->assertSame(['oidc_issuer'], $written, 'Subject and index rows must not be written after a lost writer');
+        } finally {
+            if (null === $previous_wpdb) {
+                unset($GLOBALS['wpdb']);
+            } else {
+                $GLOBALS['wpdb'] = $previous_wpdb;
+            }
+        }
+    }
+
+    /**
+     * link_subject() returns the inserted meta ID (int) on insert and renews a
+     * live writer before the subject write.
+     */
+    public function testLinkSubjectReturnsInsertedMetaIdWithLiveWriter(): void
+    {
+        $wpdb = new class {
+            public string $options = 'wp_options';
+            public int $queries = 0;
+            public function prepare($query, ...$args) { return $query; }
+            public function get_var($query) { return '0'; }
+            public function query($query) { ++$this->queries; return 1; }
+        };
+        $previous_wpdb = $GLOBALS['wpdb'] ?? null;
+        $GLOBALS['wpdb'] = $wpdb;
+
+        try {
+            Functions\when('get_user_meta')->justReturn('');
+            Functions\when('update_user_meta')->alias(
+                fn($user_id, $key) => 'oidc_subject' === $key ? 4321 : true
+            );
+
+            $result = OIDC_User_Index::link_subject(42, 'user-123-abc', self::ISSUER, 'writer-handle');
+
+            $this->assertSame(4321, $result);
+            $this->assertSame(1, $wpdb->queries);
+        } finally {
+            if (null === $previous_wpdb) {
+                unset($GLOBALS['wpdb']);
+            } else {
+                $GLOBALS['wpdb'] = $previous_wpdb;
+            }
+        }
+    }
+
+    /**
      * Test get_linked_user_ids tells a failed query from an empty result.
      */
     public function testGetLinkedUserIds(): void

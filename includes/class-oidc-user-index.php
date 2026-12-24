@@ -199,18 +199,26 @@ class OIDC_User_Index {
 	 * value-scan fallback still resolves the user and indexing is
 	 * re-attempted on that hit.
 	 *
-	 * @param int    $user_id The WordPress user ID.
-	 * @param string $subject The raw sub claim value.
-	 * @param string $issuer  The validated iss claim value.
+	 * @param int         $user_id The WordPress user ID.
+	 * @param string      $subject The raw sub claim value.
+	 * @param string      $issuer  The validated iss claim value.
+	 * @param string|null $writer  Identity reset writer handle, if held.
 	 * @return int|bool Result of the legacy meta write (meta ID, true, or false).
 	 */
-	public static function link_subject( int $user_id, string $subject, string $issuer ): int|bool {
+	public static function link_subject( int $user_id, string $subject, string $issuer, ?string $writer = null ): int|bool {
 		$previous = get_user_meta( $user_id, self::LEGACY_SUBJECT_META_KEY, true );
 
 		// SECURITY: The issuer is written first. An issuer without a subject is
 		// ignored, but a subject without an issuer would match any issuer.
 		if ( false === update_user_meta( $user_id, self::ISSUER_META_KEY, $issuer )
 			&& get_user_meta( $user_id, self::ISSUER_META_KEY, true ) !== $issuer ) {
+			return false;
+		}
+
+		// Issuer metadata writes run hooks that can stall past a reset. Renew
+		// immediately before the authoritative subject write and bail on a
+		// lost writer, leaving only the inert issuer row behind.
+		if ( null !== $writer && ! OIDC_Reset_Guard::renew_write( $writer ) ) {
 			return false;
 		}
 
