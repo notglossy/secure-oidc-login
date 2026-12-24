@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Automatic refresh now clears shared tokens and signs the account out of all WordPress sessions, including password sessions, when the IdP returns `invalid_grant`. With Enforce Token Rotation enabled, a refresh response missing a refresh token or returning the unchanged token is a policy failure handled the same way immediately, including on background shutdown refreshes, with no retry grace period. Temporary outages allow retries for up to one hour after access token expiry before sign-out.
 
 ### Fixed
+- Reset Identity Links now works with database drop-ins that omit `last_error`. If the plugin cannot verify the linked accounts or confirm cleanup, it stops before unlinking them. With those drop-ins, it reports success only after confirming that no links remain. (#107)
 - An unknown `kid` or invalid signature now triggers one verification retry with fresh keys when the cooldown allows. All JWKS fetches share a site-wide 60-second cooldown, including requests with an empty cache and failed fetches. Cached keys remain usable during the cooldown.
 - Signing out of one browser keeps shared tokens while other WordPress sessions remain, so those sessions still get refresh checks. Single Logout still sends the available `id_token_hint`.
 - A late refresh response or simultaneous logout no longer overwrites or clears the tokens from a newer sign-in.
