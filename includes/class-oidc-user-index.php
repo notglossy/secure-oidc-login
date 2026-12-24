@@ -331,6 +331,8 @@ class OIDC_User_Index {
 	 * @return int|false Number of accounts that were linked, or false on failure.
 	 */
 	public static function unlink_all_users(): int|false {
+		global $wpdb;
+
 		$count = self::count_linked_users();
 
 		if ( ! $count ) {
@@ -342,7 +344,16 @@ class OIDC_User_Index {
 		// and the next link overwrites them. Deleting them here could strip the
 		// issuer from a link made while this runs, and that link would then match
 		// any issuer.
-		return delete_metadata( 'user', 0, self::LEGACY_SUBJECT_META_KEY, '', true ) ? $count : false;
+		if ( ! delete_metadata( 'user', 0, self::LEGACY_SUBJECT_META_KEY, '', true ) ) {
+			return false;
+		}
+
+		// Without last_error, confirm that no links remain before reporting success.
+		if ( ! is_string( $wpdb->last_error ?? null ) && ! self::verify_reset_result( self::LEGACY_SUBJECT_META_KEY, 0 ) ) {
+			return false;
+		}
+
+		return $count;
 	}
 
 	/**

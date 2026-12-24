@@ -518,4 +518,55 @@ class OIDCUserIndexTest extends OIDCTestCase
             'count failed' => [null, true, false],
         ];
     }
+
+    /**
+     * Test unlink_all_users confirms the links are gone when the database
+     * drop-in has no last_error.
+     *
+     * @dataProvider unlinkWithoutLastErrorProvider
+     *
+     * @param bool        $deleted   Result of the delete.
+     * @param string|null $remaining Linked users counted after the delete.
+     * @param int|false   $expected  Expected return value.
+     */
+    public function testUnlinkAllUsersWithoutLastError(bool $deleted, ?string $remaining, int|false $expected): void
+    {
+        $GLOBALS['wpdb'] = new class(['3', $remaining]) {
+            public string $usermeta = 'wp_usermeta';
+
+            public function __construct(private array $counts) {}
+
+            public function prepare(string $sql, string $key): string
+            {
+                return $key;
+            }
+
+            public function get_var(string $key): ?string
+            {
+                return array_shift($this->counts);
+            }
+        };
+        Functions\when('delete_metadata')->justReturn($deleted);
+
+        try {
+            $this->assertSame($expected, OIDC_User_Index::unlink_all_users());
+        } finally {
+            unset($GLOBALS['wpdb']);
+        }
+    }
+
+    /**
+     * Delete results, remaining link counts and expected results.
+     *
+     * @return array<string, array{bool, string|null, int|false}>
+     */
+    public static function unlinkWithoutLastErrorProvider(): array
+    {
+        return [
+            'links confirmed gone' => [true, '0', 3],
+            'links remain' => [true, '1', false],
+            'confirmation failed' => [true, null, false],
+            'delete reported failure' => [false, '0', false],
+        ];
+    }
 }

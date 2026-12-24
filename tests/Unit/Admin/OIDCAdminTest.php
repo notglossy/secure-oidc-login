@@ -2557,6 +2557,7 @@ class OIDCAdminTest extends OIDCTestCase
         $this->stubIdentityLinkReset();
         $GLOBALS['wpdb'] = new class($ids, $linkedCount, $sidCount) {
             public string $usermeta = 'site_usermeta';
+            public bool $unlinked = false;
 
             public function __construct(private array $ids, private $linkedCount, private $sidCount) {}
 
@@ -2572,7 +2573,10 @@ class OIDCAdminTest extends OIDCTestCase
 
             public function get_var(string $key)
             {
-                return 'oidc_subject' === $key ? $this->linkedCount : $this->sidCount;
+                if ('oidc_subject' === $key) {
+                    return $this->unlinked ? '0' : $this->linkedCount;
+                }
+                return $this->sidCount;
             }
         };
         $outcome = null;
@@ -2584,6 +2588,9 @@ class OIDCAdminTest extends OIDCTestCase
         });
         Functions\when('delete_metadata')->alias(function ($type, $id, $key) use (&$deleted) {
             $deleted[] = $key;
+            if ('oidc_subject' === $key) {
+                $GLOBALS['wpdb']->unlinked = true;
+            }
             return 'oidc_sid_hash' !== $key;
         });
 
