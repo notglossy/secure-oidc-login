@@ -601,7 +601,7 @@ define('WP_DEBUG_LOG', true);
 
 Then check `/wp-content/debug.log` for OIDC-related messages.
 
-Failed sign-ins log a fixed line in the form `Sign-in error [general_code] reason=reason_code` (some early failures log only `Sign-in error [general_code]`). `general_code` is the coarse error category (such as `idp_error`, `token_validation_failed` or `user_provisioning_failed`); `reason_code` narrows down the cause:
+After the callback's `state` and browser cookie have been verified, a failed callback logs `Sign-in error [general_code] reason=reason_code`. The general code identifies the stage (such as `idp_error`, `token_validation_failed` or `user_provisioning_failed`); the reason narrows down the cause:
 
 - `creation_disabled`: no linked account matched and "Create Users" is disabled.
 - `email_unverified`: Require Verified Email is enabled and the email is not verified.
@@ -612,7 +612,7 @@ Failed sign-ins log a fixed line in the form `Sign-in error [general_code] reaso
 - Provider OAuth error codes returned by the identity provider, such as `login_required`, `invalid_scope` or `access_denied`, when allowlisted.
 - `unknown` or `unknown_error`: an unrecognised or unmapped cause; other allowlisted codes may also appear.
 
-Diagnostics are only logged after the callback's `state` and browser cookie binding have been validated, so unbound requests do not write sign-in error logs. Logs and redirects never include tokens, secrets, claim values, personal data, raw provider error descriptions or response bodies, and redirects use generic fixed messages with `Cache-Control: no-store`.
+Login initiation failures and callbacks that fail the state or cookie check do not produce `Sign-in error` entries. Sign-in redirects use `Cache-Control: no-store`. On failure, only the general error code is sent to the login page, which displays a fixed message.
 
 ## Dependencies
 

@@ -155,21 +155,22 @@ class OIDCCallbackTest extends OIDCTestCase
         $this->assertRedirectError('missing_state');
     }
 
-    public static function lockoutExpiryCases(): array
+    public function testThrottledInitiationRedirectsWithoutLogging(): void
     {
-        return [
-            'known expiry' => [true],
-            'lockout evicted before expiry lookup' => [false],
-        ];
+        $limiter = $this->createMock(OIDC_Rate_Limiter::class);
+        $limiter->expects($this->once())->method('is_rate_limited')->with('login')->willReturn(true);
+        $limiter->expects($this->never())->method('record_attempt');
+        (new ReflectionClass($this->plugin))->getProperty('rate_limiter')->setValue($this->plugin, $limiter);
+
+        $this->assertInitiationRedirect('https://example.com/wp-login.php?oidc_error=rate_limited');
+        $this->assertNoStoreBeforeRedirect();
+        $this->assertSame('', $this->readErrorLog());
     }
 
-    #[DataProvider('lockoutExpiryCases')]
-    public function testThrottledCallbackDiscardsOnlyTheConsumedFlow(bool $hasExpiry): void
+    public function testThrottledCallbackDiscardsOnlyTheConsumedFlow(): void
     {
         $limiter = $this->createMock(OIDC_Rate_Limiter::class);
         $limiter->expects($this->once())->method('is_rate_limited')->with('callback')->willReturn(true);
-        $limiter->expects($this->once())->method('get_lockout_expiry')->with('callback')
-            ->willReturn($hasExpiry ? time() + 60 : false);
         $limiter->expects($this->never())->method('record_attempt');
         (new ReflectionClass($this->plugin))->getProperty('rate_limiter')->setValue($this->plugin, $limiter);
         $this->expectRejectedExchanges(0);
@@ -178,6 +179,8 @@ class OIDCCallbackTest extends OIDCTestCase
         $otherFlow = $this->transients;
         $this->startFlow(2);
         $this->assertRedirectError('rate_limited');
+        $this->assertNoStoreBeforeRedirect();
+        $this->assertStringContainsString('Sign-in error [rate_limited] reason=unknown', $this->readErrorLog());
         $this->assertSame($otherFlow, $this->transients);
     }
 
@@ -222,7 +225,7 @@ class OIDCCallbackTest extends OIDCTestCase
         $generic = Secure_OIDC_Login::get_error_message('not_configured');
         $this->assertNotSame('', $generic);
         $this->assertSame(Secure_OIDC_Login::get_error_message('any_unknown_code'), $generic);
-        $this->assertStringContainsString('[not_configured]', $this->readErrorLog());
+        $this->assertSame('', $this->readErrorLog());
     }
 
     public static function providerConfigurationProvider(): array

@@ -635,12 +635,7 @@ class Secure_OIDC_Login {
 	public function initiate_login(): void {
 		// SECURITY: Check rate limit to prevent state exhaustion attacks
 		if ( $this->rate_limiter->is_rate_limited( 'login' ) ) {
-			$expiry = $this->rate_limiter->get_lockout_expiry( 'login' );
-			if ( false !== $expiry ) {
-				$this->redirect_rate_limited();
-			} else {
-				$this->handle_error( 'rate_limited' );
-			}
+			$this->redirect_error( 'rate_limited' );
 			return;
 		}
 
@@ -654,7 +649,7 @@ class Secure_OIDC_Login {
 		$authorization_endpoint = self::get_setting( 'authorization_endpoint', $options );
 
 		if ( empty( $client_id ) || empty( $authorization_endpoint ) ) {
-			$this->handle_error( 'not_configured' );
+			$this->redirect_error( 'not_configured' );
 			return;
 		}
 
@@ -786,7 +781,7 @@ class Secure_OIDC_Login {
 		// phpcs:disable WordPress.Security.NonceVerification.Recommended
 		// Verify state to prevent CSRF
 		if ( empty( $_GET['state'] ) ) {
-			$this->handle_error( 'missing_state' );
+			$this->redirect_error( 'missing_state' );
 			return;
 		}
 
@@ -796,7 +791,7 @@ class Secure_OIDC_Login {
 		if ( ! $stored_state ) {
 			// Clear any stale binding cookie from this expired/unknown flow.
 			$this->clear_state_cookie();
-			$this->handle_error( 'invalid_state' );
+			$this->redirect_error( 'invalid_state' );
 			return;
 		}
 
@@ -817,7 +812,7 @@ class Secure_OIDC_Login {
 			delete_transient( 'oidc_nonce_' . $state );
 			delete_transient( 'oidc_code_verifier_' . $state );
 			$this->clear_state_cookie();
-			$this->handle_error( 'state_binding_failed' );
+			$this->redirect_error( 'state_binding_failed' );
 			return;
 		}
 
@@ -829,12 +824,7 @@ class Secure_OIDC_Login {
 			delete_transient( 'oidc_nonce_' . $state );
 			delete_transient( 'oidc_code_verifier_' . $state );
 
-			$expiry = $this->rate_limiter->get_lockout_expiry( 'callback' );
-			if ( false !== $expiry ) {
-				$this->redirect_rate_limited();
-			} else {
-				$this->handle_error( 'rate_limited' );
-			}
+			$this->handle_error( 'rate_limited' );
 			return;
 		}
 
@@ -1448,13 +1438,6 @@ class Secure_OIDC_Login {
 	}
 
 	/**
-	 * Redirect to login page with the rate-limited error code.
-	 */
-	private function redirect_rate_limited(): void {
-		$this->handle_error( 'rate_limited' );
-	}
-
-	/**
 	 * Emit an explicit no-store directive before login redirects.
 	 *
 	 * Login initiation and callback redirects must never be cached by browsers or
@@ -1530,7 +1513,7 @@ class Secure_OIDC_Login {
 	}
 
 	/**
-	 * Redirect to login page with an OIDC error code.
+	 * Log a browser-bound callback failure and redirect to the login page.
 	 *
 	 * SECURITY: Only controlled error codes travel through the redirect URL (mapped
 	 * to fixed messages by display_login_errors()). The optional reason is a fixed
@@ -1542,12 +1525,16 @@ class Secure_OIDC_Login {
 	 * @param string|null $reason Optional fixed diagnostic reason (log only).
 	 */
 	private function handle_error( string $code, ?string $reason = null ): void {
-		// Expected browser-state failures are unauthenticated noise; do not log them.
-		if ( ! in_array( $code, array( 'missing_state', 'invalid_state', 'state_binding_failed' ), true ) ) {
-			$safe_reason = $reason ?? 'unknown'; // Reason is already strictly allowlisted by callers.
-			error_log( sprintf( '[Secure OIDC Login] Sign-in error [%s] reason=%s', $code, $safe_reason ) );
-		}
+		error_log( sprintf( '[Secure OIDC Login] Sign-in error [%s] reason=%s', $code, $reason ?? 'unknown' ) );
+		$this->redirect_error( $code );
+	}
 
+	/**
+	 * Redirect without logging. Use directly until callback binding is verified.
+	 *
+	 * @param string $code Error code mapped by get_error_message().
+	 */
+	private function redirect_error( string $code ): void {
 		$login_url = wp_login_url();
 		$login_url = add_query_arg( 'oidc_error', rawurlencode( $code ), $login_url );
 
