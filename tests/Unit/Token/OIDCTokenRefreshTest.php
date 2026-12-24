@@ -178,6 +178,16 @@ class OIDCTokenRefreshTest extends OIDCTestCase
                 }
                 if (str_starts_with($sql, 'DELETE FROM site_options WHERE option_name LIKE %s')) {
                     [$like, $cutoff] = $this->args;
+                    if ('oidc\\_reset\\_writer\\_%' === $like) {
+                        $deleted = 0;
+                        foreach ($this->locks as $lockKey => $value) {
+                            if (str_starts_with($lockKey, 'oidc_reset_writer_') && (int) $value <= $cutoff) {
+                                unset($this->locks[$lockKey]);
+                                ++$deleted;
+                            }
+                        }
+                        return $deleted;
+                    }
                     $deleted = 0;
                     foreach ($this->locks as $lockKey => $value) {
                         if (str_starts_with($lockKey, 'oidc_refresh_lock_') && (int) $value <= $cutoff) {

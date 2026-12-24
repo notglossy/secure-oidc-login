@@ -731,17 +731,19 @@ class OIDCUserIndexTest extends OIDCTestCase
      *
      * @dataProvider unlinkAllUsersProvider
      *
-     * @param int|null  $linked   Number of linked users, or null if the count fails.
-     * @param bool      $deleted  Result of the delete.
-     * @param int|false $expected Expected return value.
+     * @param int|null  $linked    Number of linked users, or null if the count fails.
+     * @param bool      $deleted   Result of the delete.
+     * @param int|null  $remaining Subjects remaining after the delete, or null if unreadable.
+     * @param int|false $expected  Expected return value.
      */
-    public function testUnlinkAllUsers(?int $linked, bool $deleted, int|false $expected): void
+    public function testUnlinkAllUsers(?int $linked, bool $deleted, ?int $remaining, int|false $expected): void
     {
         $GLOBALS['wpdb'] = new \wpdb();
         $GLOBALS['wpdb']->var = null === $linked ? null : (string) $linked;
         $keys = [];
-        Functions\when('delete_metadata')->alias(function ($type, $id, $key, $value, $all) use (&$keys, $deleted) {
+        Functions\when('delete_metadata')->alias(function ($type, $id, $key, $value, $all) use (&$keys, $deleted, $remaining) {
             $keys[] = $key;
+            $GLOBALS['wpdb']->var = null === $remaining ? null : (string) $remaining;
             return $deleted;
         });
 
@@ -757,15 +759,18 @@ class OIDCUserIndexTest extends OIDCTestCase
     /**
      * Linked user counts, delete outcomes and expected results.
      *
-     * @return array<string, array{int|null, bool, int|false}>
+     * @return array<string, array{int|null, bool, int|null, int|false}>
      */
     public static function unlinkAllUsersProvider(): array
     {
         return [
-            'links removed' => [3, true, 3],
-            'nothing linked' => [0, false, 0],
-            'delete failed' => [3, false, false],
-            'count failed' => [null, true, false],
+            'links removed' => [3, true, 0, 3],
+            'nothing linked' => [0, false, 0, 0],
+            'false-negative drop-in deletes rows despite false return' => [3, false, 0, 3],
+            'false-positive drop-in leaves rows despite true return' => [3, true, 3, false],
+            'partial deletion leaves rows' => [3, true, 1, false],
+            'unreadable post-delete count' => [3, true, null, false],
+            'count failed' => [null, true, 0, false],
         ];
     }
 }

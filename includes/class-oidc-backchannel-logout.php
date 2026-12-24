@@ -127,43 +127,71 @@ class OIDC_Backchannel_Logout {
 	 * @return true|WP_Error True if processed, WP_Error (invalid token) otherwise.
 	 */
 	public function handle_logout_token( string $logout_token ): bool|WP_Error {
+		// Capture the idle generation BEFORE validation: validation can stall on
+		// a JWKS fetch, and a reset completing meanwhile must prevent this logout
+		// from cleaning up sessions and tokens established after the reset.
+		$generation = OIDC_Reset_Guard::generation();
+
+		// Always validate, even while a reset is active, so invalid tokens still
+		// return their WP_Error rather than being masked by a success response.
 		$claims = $this->client->validate_logout_token( $logout_token );
 		if ( is_wp_error( $claims ) ) {
 			error_log( '[Secure OIDC Login] Back-channel logout token rejected: ' . $claims->get_error_message() );
 			return $claims;
 		}
 
-		$sub_user = ! empty( $claims['sub'] ) ? OIDC_User_Index::find_user_by_subject( (string) $claims['sub'], (string) ( $claims['iss'] ?? '' ) ) : null;
-		$sid_user = ! empty( $claims['sid'] ) ? $this->get_user_by_sid( (string) $claims['sid'] ) : null;
-
-		// SECURITY: If both identifiers are present they must agree; a token whose
-		// sub and sid point at different accounts is malformed or mixed up.
-		if ( $sub_user && $sid_user && $sub_user->ID !== $sid_user->ID ) {
-			error_log( '[Secure OIDC Login] Back-channel logout rejected: sub and sid resolve to different users.' );
-			return new WP_Error( 'oidc_error', __( 'Logout token sub and sid identify different users.', 'secure-oidc-login' ) );
-		}
-
-		$user = $sub_user ?? $sid_user;
-
-		// No matching user/session: return success without acting. The token was
-		// validly signed by the IdP, so this is a session we never had (or already
-		// cleaned up) - and a uniform success response avoids confirming which
-		// subjects have accounts here (Section 2.8 allows 200 when there is
-		// nothing to log out).
-		if ( null === $user ) {
+		// A reset is active (or its state could not be read): the reset owns
+		// cleanup, so a valid token succeeds without acting.
+		if ( null === $generation ) {
 			return true;
 		}
 
-		$this->terminate_user_sessions( $user->ID );
+		// Register as a writer for the captured generation before resolving the
+		// user, so a reset cannot interleave with lookups and session destruction.
+		$writer = OIDC_Reset_Guard::begin_write( $generation );
+		if ( null === $writer ) {
+			return true;
+		}
 
-		error_log(
-			sprintf(
-				'[Secure OIDC Login] Back-channel logout: terminated sessions for user %d',
-				$user->ID
-			)
-		);
+		try {
+			$sub_user = ! empty( $claims['sub'] ) ? OIDC_User_Index::find_user_by_subject( (string) $claims['sub'], (string) ( $claims['iss'] ?? '' ) ) : null;
+			$sid_user = ! empty( $claims['sid'] ) ? $this->get_user_by_sid( (string) $claims['sid'] ) : null;
 
-		return true;
+			// SECURITY: If both identifiers are present they must agree; a token whose
+			// sub and sid point at different accounts is malformed or mixed up.
+			if ( $sub_user && $sid_user && $sub_user->ID !== $sid_user->ID ) {
+				error_log( '[Secure OIDC Login] Back-channel logout rejected: sub and sid resolve to different users.' );
+				return new WP_Error( 'oidc_error', __( 'Logout token sub and sid identify different users.', 'secure-oidc-login' ) );
+			}
+
+			$user = $sub_user ?? $sid_user;
+
+			// No matching user/session: return success without acting. The token was
+			// validly signed by the IdP, so this is a session we never had (or already
+			// cleaned up) - and a uniform success response avoids confirming which
+			// subjects have accounts here (Section 2.8 allows 200 when there is
+			// nothing to log out).
+			if ( null === $user ) {
+				return true;
+			}
+
+			if ( ! $this->terminate_user_sessions( $user->ID, $writer ) ) {
+				// Writer ownership was lost (e.g. reset completed): return success
+				// without logging a termination that did not complete.
+				return true;
+			}
+
+			error_log(
+				sprintf(
+					'[Secure OIDC Login] Back-channel logout: terminated sessions for user %d',
+					$user->ID
+				)
+			);
+
+			return true;
+		} finally {
+			OIDC_Reset_Guard::end_write( $writer );
+		}
 	}
 
 	/**
@@ -174,28 +202,47 @@ class OIDC_Backchannel_Logout {
 	 * the user are destroyed - the conservative reading the spec permits.
 	 * delete_user_meta() without a value removes every tracked sid row.
 	 *
-	 * @param int $user_id The WordPress user ID.
-	 * @return void
+	 * Renews the reset-guard writer slot before each destructive step so a
+	 * stalled logout cannot resume writing after losing its slot to a reset.
+	 *
+	 * @param int    $user_id The WordPress user ID.
+	 * @param string $writer  Reset-guard writer handle acquired by the caller.
+	 * @return bool True if all cleanup completed, false if writer ownership was lost.
 	 */
-	private function terminate_user_sessions( int $user_id ): void {
+	private function terminate_user_sessions( int $user_id, string $writer ): bool {
 		$sessions = WP_Session_Tokens::get_instance( $user_id );
+
+		if ( ! OIDC_Reset_Guard::renew_write( $writer ) ) {
+			return false;
+		}
 		$sessions->destroy_all();
 
+		if ( ! OIDC_Reset_Guard::renew_write( $writer ) ) {
+			return false;
+		}
 		$this->token_manager->clear_tokens( $user_id );
 
 		// Capture the tracked hashes before deleting the legacy rows so their
 		// indexed counterparts can be removed as well.
 		$tracked = get_user_meta( $user_id, self::SID_HASH_META_KEY, false );
 
+		if ( ! OIDC_Reset_Guard::renew_write( $writer ) ) {
+			return false;
+		}
 		delete_user_meta( $user_id, self::SID_HASH_META_KEY );
 
 		if ( is_array( $tracked ) ) {
 			foreach ( $tracked as $sid_hash ) {
 				if ( is_string( $sid_hash ) && '' !== $sid_hash ) {
+					if ( ! OIDC_Reset_Guard::renew_write( $writer ) ) {
+						return false;
+					}
 					OIDC_User_Index::unindex_sid( $user_id, $sid_hash );
 				}
 			}
 		}
+
+		return true;
 	}
 
 	/**

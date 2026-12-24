@@ -94,6 +94,9 @@ class OIDC_Reset_Guard {
 		$owner = bin2hex( random_bytes( 16 ) );
 		$key   = self::WRITER_PREFIX . $owner;
 
+		// Bounded probabilistic GC so abandoned writer rows do not accumulate.
+		self::maybe_sweep_expired_writers();
+
 		$inserted = $wpdb->query(
 			$wpdb->prepare(
 				"INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')",
@@ -199,13 +202,7 @@ class OIDC_Reset_Guard {
 		$like = addcslashes( self::WRITER_PREFIX, '_%' ) . '%';
 
 		// Bounded GC of expired writer rows (live COUNT below ignores expiry anyway).
-		$wpdb->query(
-			$wpdb->prepare(
-				"DELETE FROM {$wpdb->options} WHERE option_name LIKE %s AND CAST(option_value AS UNSIGNED) <= %d LIMIT 100",
-				$like,
-				$now
-			)
-		);
+		self::maybe_sweep_expired_writers( true );
 
 		// Fresh current read of live writer rows.
 		$live = $wpdb->get_var(
@@ -363,6 +360,35 @@ class OIDC_Reset_Guard {
 	 */
 	private static function claim_value( string $owner, int $expires ): string {
 		return self::CLAIM_PREFIX . $expires . ':' . $owner . ':' . bin2hex( random_bytes( 8 ) );
+	}
+
+	/**
+	 * Delete up to 100 expired writer rows, forced or sampled at ~1%.
+	 *
+	 * @param bool          $force   Bypass sampling for reset calls and deterministic tests.
+	 * @param callable|null $sampler Optional random integer callable ( min, max ); defaults to random_int().
+	 * @return void
+	 */
+	private static function maybe_sweep_expired_writers( bool $force = false, ?callable $sampler = null ): void {
+		if ( ! self::has_database() ) {
+			return;
+		}
+		try {
+			if ( ! $force && 1 !== ( $sampler ?? 'random_int' )( 1, 100 ) ) {
+				return;
+			}
+		} catch ( \Throwable $e ) {
+			return; // Sampling failure must not block writer registration.
+		}
+
+		global $wpdb;
+		$wpdb->query(
+			$wpdb->prepare(
+				"DELETE FROM {$wpdb->options} WHERE option_name LIKE %s AND CAST(option_value AS UNSIGNED) <= %d LIMIT 100",
+				addcslashes( self::WRITER_PREFIX, '_%' ) . '%',
+				time()
+			)
+		);
 	}
 
 	/**

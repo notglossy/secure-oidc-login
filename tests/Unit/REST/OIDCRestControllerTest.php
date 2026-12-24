@@ -1318,6 +1318,58 @@ class OIDCRestControllerTest extends OIDCTestCase
     }
 
     /**
+     * A valid logout token that the handler completes without destructive
+     * cleanup (e.g. deferred to an owning reset, or no matching session) is a
+     * 200 no-store response and must not be counted as an invalid attempt.
+     */
+    public function testBackchannelLogoutNoCleanupTrueReturns200WithoutRateLimitRecord(): void
+    {
+        Functions\when('get_option')->justReturn(['enable_backchannel_logout' => true]);
+
+        $recorded = [];
+        Functions\when('set_transient')->alias(static function ($key, $value) use (&$recorded) {
+            $recorded[] = $key;
+            return true;
+        });
+
+        [$controller, $request] = $this->buildBackchannelScenario(true, 'reset-deferred.logout.token');
+
+        $result = $controller->backchannel_logout($request);
+
+        $this->assertSame(200, $result->get_status());
+        $this->assertSame('no-store', $result->get_headers()['Cache-Control'] ?? null);
+        $this->assertSame([], $recorded);
+    }
+
+    /**
+     * End-to-end with the real OIDC_Backchannel_Logout: a WP_Error preserved
+     * from token validation maps to a 400 invalid_request response.
+     */
+    public function testBackchannelLogoutRealHandlerPreservesWpErrorAs400(): void
+    {
+        Functions\when('get_option')->justReturn(['enable_backchannel_logout' => true]);
+        Functions\when('get_users')->justReturn([]);
+
+        $client = \Mockery::mock(\OIDC_Client::class);
+        $client->shouldReceive('validate_logout_token')
+            ->once()
+            ->andReturn(new WP_Error('oidc_error', 'Invalid logout token signature.'));
+        $tokens = \Mockery::mock(\OIDC_Token_Manager::class);
+        $tokens->shouldNotReceive('clear_tokens');
+
+        $handler = new \OIDC_Backchannel_Logout($client, $tokens);
+        $controller = new OIDC_REST_Controller($handler);
+
+        $request = $this->createMock(WP_REST_Request::class);
+        $request->method('get_param')->willReturn('forged.logout.token');
+
+        $result = $controller->backchannel_logout($request);
+
+        $this->assertSame(400, $result->get_status());
+        $this->assertSame(['error' => 'invalid_request'], $result->get_data());
+    }
+
+    /**
      * Test an invalid logout token still counts toward the rate limit.
      */
     public function testBackchannelLogoutInvalidTokenRecordsAttempt(): void

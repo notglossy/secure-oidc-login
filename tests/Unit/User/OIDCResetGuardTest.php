@@ -366,6 +366,61 @@ class OIDCResetGuardTest extends OIDCTestCase
         $this->assertCount(2, $like_args, 'Both GC and live COUNT bind escaped LIKE prefix via %s');
     }
 
+    public function test_begin_write_sweep_is_deterministic_via_sampler_seam(): void
+    {
+        $sweep = new \ReflectionMethod(OIDC_Reset_Guard::class, 'maybe_sweep_expired_writers');
+        $now = time();
+        for ($i = 0; $i < 105; ++$i) {
+            $this->db->rows[sprintf('oidc_reset_writer_expired%03d', $i)] = (string) ($now - 10);
+        }
+        $live_key = 'oidc_reset_writer_live';
+        $this->db->rows[$live_key] = (string) ($now + 60);
+        $this->db->rows['oidcXresetXwriterXdecoy'] = (string) ($now - 10);
+        $this->db->rows['oidc_reset_other_option'] = (string) ($now - 10);
+
+        $sweeps = fn(): array => array_values(array_filter(
+            $this->db->calls,
+            static fn(array $call): bool => $call['method'] === 'query'
+                && str_starts_with($call['sql'], 'DELETE FROM wp_options WHERE option_name LIKE %s')
+        ));
+
+        // Skipped sample: no DELETE runs and every row remains.
+        $sweep->invoke(null, false, static fn(int $min, int $max): int => 2);
+        $this->assertSame([], $sweeps());
+        $this->assertCount(105, array_filter(array_keys($this->db->rows), static fn(string $k): bool => str_starts_with($k, 'oidc_reset_writer_expired')));
+
+        // CSPRNG failure fails soft without throwing or sweeping.
+        $sweep->invoke(null, false, static function (int $min, int $max): int {
+            throw new \RuntimeException('CSPRNG unavailable');
+        });
+        $this->assertSame([], $sweeps());
+
+        // Selected sample sweeps at most 100 expired writer rows.
+        $sweep->invoke(null, false, static fn(int $min, int $max): int => 1);
+        $queries = $sweeps();
+        $this->assertCount(1, $queries);
+        $this->assertStringContainsString('CAST(option_value AS UNSIGNED) <= %d LIMIT 100', $queries[0]['sql']);
+        $this->assertSame('oidc\\_reset\\_writer\\_%', $queries[0]['args'][0]);
+        $expiredLeft = array_filter(array_keys($this->db->rows), static fn(string $k): bool => str_starts_with($k, 'oidc_reset_writer_expired'));
+        $this->assertCount(5, $expiredLeft, 'Expired rows beyond LIMIT 100 remain');
+        $this->assertArrayHasKey($live_key, $this->db->rows, 'Live writer rows are untouched');
+        $this->assertArrayHasKey('oidcXresetXwriterXdecoy', $this->db->rows, 'Unescaped LIKE decoy names are untouched');
+        $this->assertArrayHasKey('oidc_reset_other_option', $this->db->rows, 'Unrelated options are untouched');
+
+        // begin_write uses the helper before insertion without disturbing live writers.
+        $owner = OIDC_Reset_Guard::begin_write('0');
+        $this->assertIsString($owner);
+        $this->assertArrayHasKey($live_key, $this->db->rows);
+        $this->assertArrayHasKey('oidcXresetXwriterXdecoy', $this->db->rows);
+
+        // Missing database exits before sampling.
+        $GLOBALS['wpdb'] = null;
+        $sweep->invoke(null, false, static function (int $min, int $max): int {
+            throw new \RuntimeException('sampler must not run without database');
+        });
+        $this->addToAssertionCount(1);
+    }
+
     public function test_expired_reset_claim_can_be_taken_over_without_stale_release_or_renew(): void
     {
         $first = OIDC_Reset_Guard::begin_reset();

@@ -2561,6 +2561,10 @@ class OIDCAdminTest extends OIDCTestCase
 
             private ?string $meta_key = null;
 
+            public bool $subject_unlinked = false;
+
+            public $remaining_subjects = null;
+
             public function __construct(private array $ids, private $linkedCount, private $sidCount) {}
 
             public function prepare(string $sql, ...$args): string
@@ -2581,7 +2585,7 @@ class OIDCAdminTest extends OIDCTestCase
                     return '0';
                 }
                 if ('oidc_subject' === $this->meta_key) {
-                    return $this->linkedCount;
+                    return $this->subject_unlinked ? $this->remaining_subjects : $this->linkedCount;
                 }
                 if ('oidc_sid_hash' === $this->meta_key) {
                     return $this->sidCount;
@@ -2604,6 +2608,10 @@ class OIDCAdminTest extends OIDCTestCase
         });
         Functions\when('delete_metadata')->alias(function ($type, $id, $key) use (&$deleted) {
             $deleted[] = $key;
+            if ('oidc_subject' === $key) {
+                $GLOBALS['wpdb']->subject_unlinked = true;
+                $GLOBALS['wpdb']->remaining_subjects = '0';
+            }
             return 'oidc_sid_hash' !== $key;
         });
 
@@ -2639,6 +2647,94 @@ class OIDCAdminTest extends OIDCTestCase
     }
 
     /**
+     * Test reset verifies subject removal rather than delete_metadata()'s return
+     * value on drop-ins that do not report last_error.
+     *
+     * @covers OIDC_User_Index::unlink_all_users
+     * @dataProvider unlinkVerificationCases
+     */
+    public function testIdentityLinkResetVerifiesUnlinkWithoutLastError(bool $deleteResult, $remainingSubjects, int|false $expected): void
+    {
+        $hadDatabase = array_key_exists('wpdb', $GLOBALS);
+        $previous = $GLOBALS['wpdb'] ?? null;
+        $this->stubIdentityLinkReset();
+        // Deliberately no last_error property: count verification must be used.
+        $GLOBALS['wpdb'] = new class($remainingSubjects) {
+            public string $usermeta = 'site_usermeta';
+
+            public string $options = 'wp_options';
+
+            private ?string $meta_key = null;
+
+            public bool $subject_unlinked = false;
+
+            public function __construct(private $remainingSubjects) {}
+
+            public function prepare(string $sql, ...$args): string
+            {
+                $this->meta_key = isset($args[0]) && is_string($args[0]) ? $args[0] : null;
+                return $sql;
+            }
+
+            public function get_col(string $sql): array
+            {
+                return ['1', '7'];
+            }
+
+            public function get_var(string $sql)
+            {
+                if (str_contains($sql, $this->options)) {
+                    return '0';
+                }
+                if ('oidc_subject' === $this->meta_key) {
+                    return $this->subject_unlinked ? $this->remainingSubjects : '2';
+                }
+                return '0';
+            }
+
+            public function query(string $sql): int
+            {
+                return 1;
+            }
+        };
+        $outcome = null;
+        \WP_Session_Tokens::reset();
+        Functions\when('set_transient')->alias(function ($key, $value) use (&$outcome) {
+            $outcome = $value;
+            return true;
+        });
+        Functions\when('delete_metadata')->alias(function ($type, $id, $key) use ($deleteResult) {
+            if ('oidc_subject' === $key) {
+                $GLOBALS['wpdb']->subject_unlinked = true;
+                return $deleteResult;
+            }
+            return true;
+        });
+
+        try {
+            $this->assertSame('redirect', $this->runIdentityLinkReset());
+            $this->assertSame(['count' => $expected], $outcome);
+        } finally {
+            \WP_Session_Tokens::reset();
+            if ($hadDatabase) {
+                $GLOBALS['wpdb'] = $previous;
+            } else {
+                unset($GLOBALS['wpdb']);
+            }
+        }
+    }
+
+    public static function unlinkVerificationCases(): array
+    {
+        return [
+            'false-negative drop-in deletes rows but returns false' => [false, '0', 2],
+            'false-positive drop-in returns true but subjects survive' => [true, '2', false],
+            'partial deletion leaves subjects' => [true, '1', false],
+            'unreadable post-delete count' => [true, null, false],
+        ];
+    }
+
+    /**
      * Test a permitted, confirmed request signs out the other linked users,
      * resets the links and redirects.
      */
@@ -2656,6 +2752,9 @@ class OIDCAdminTest extends OIDCTestCase
         $signed_out = [];
         Functions\when('delete_metadata')->alias(function ($type, $id, $key) use (&$signed_out) {
             $signed_out[$key] = \WP_Session_Tokens::$destroyed_user_ids;
+            if ('oidc_subject' === $key) {
+                $GLOBALS['wpdb']->var = '0';
+            }
             return true;
         });
 
@@ -2687,6 +2786,9 @@ class OIDCAdminTest extends OIDCTestCase
                 $signed_out_at_unlink = \WP_Session_Tokens::$destroyed_user_ids;
                 // Simulate an interruption as unlinking begins; links remain.
                 throw new \RuntimeException('interrupted');
+            }
+            if ('oidc_subject' === $key) {
+                $GLOBALS['wpdb']->var = '0';
             }
             return true;
         });
@@ -2831,7 +2933,12 @@ class OIDCAdminTest extends OIDCTestCase
             $outcome = $value;
             return true;
         });
-        Functions\when('delete_metadata')->justReturn(true);
+        Functions\when('delete_metadata')->alias(function ($type, $id, $key) {
+            if ('oidc_subject' === $key) {
+                $GLOBALS['wpdb']->var = '0';
+            }
+            return true;
+        });
 
         $this->assertSame('redirect', $this->runIdentityLinkReset());
         $this->assertSame(['count' => $expectedCount], $outcome);

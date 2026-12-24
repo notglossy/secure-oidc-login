@@ -366,7 +366,11 @@ class OIDC_User_Index {
 		// and the next link overwrites them. Deleting them here could strip the
 		// issuer from a link made while this runs, and that link would then match
 		// any issuer.
-		return delete_metadata( 'user', 0, self::LEGACY_SUBJECT_META_KEY, '', true ) ? $count : false;
+		// A drop-in may return false after deleting the rows, or true while rows
+		// remain, so verify the post-delete count rather than the return value.
+		delete_metadata( 'user', 0, self::LEGACY_SUBJECT_META_KEY, '', true );
+
+		return 0 === self::count_linked_users() ? $count : false;
 	}
 
 	/**

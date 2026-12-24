@@ -13,12 +13,142 @@ use Brain\Monkey\Functions;
 use Mockery;
 use OIDC_Backchannel_Logout;
 use OIDC_Client;
+use OIDC_Reset_Guard;
 use OIDC_Token_Manager;
 use OIDC_User_Index;
 use SecureOIDCLogin\Tests\OIDCTestCase;
 use WP_Error;
 use WP_Session_Tokens;
 use WP_User;
+
+/**
+ * Minimal stateful $wpdb stand-in for exercising the real reset guard.
+ */
+class LogoutResetFakeWpdb
+{
+    public string $options = 'wp_options';
+
+    /** @var array<string, string> */
+    public array $rows = [];
+
+    /** @var array<int, mixed> */
+    private array $last_args = [];
+
+    public int $renew_calls = 0;
+    public ?int $fail_renew_at = null;
+
+    /** @var callable|null Invoked once after a writer row is inserted. */
+    public $after_writer_insert = null;
+
+    public function prepare(string $query, ...$args): string
+    {
+        $this->last_args = $args;
+        return $query;
+    }
+
+    public function query(string $sql)
+    {
+        $args = $this->last_args;
+        $this->last_args = [];
+
+        if (str_starts_with($sql, 'INSERT IGNORE')) {
+            $name = (string) $args[0];
+            if (isset($this->rows[$name])) {
+                return 0;
+            }
+            $this->rows[$name] = (string) $args[1];
+            if (str_starts_with($name, 'oidc_reset_writer_') && is_callable($this->after_writer_insert)) {
+                $hook = $this->after_writer_insert;
+                $this->after_writer_insert = null;
+                $hook($this);
+            }
+            return 1;
+        }
+
+        if (str_starts_with($sql, 'DELETE')) {
+            if (str_contains($sql, 'LIMIT')) {
+                $removed = 0;
+                $now = (int) $args[1];
+                foreach ($this->rows as $name => $value) {
+                    if ($removed >= 100) {
+                        break;
+                    }
+                    // Sweep only expired writer rows, never live writers or claims.
+                    if (str_starts_with($name, 'oidc_reset_writer_') && (int) $value <= $now) {
+                        unset($this->rows[$name]);
+                        ++$removed;
+                    }
+                }
+                return $removed;
+            }
+            $name = (string) $args[0];
+            if (!isset($this->rows[$name])) {
+                return 0;
+            }
+            unset($this->rows[$name]);
+            return 1;
+        }
+
+        if (str_starts_with($sql, 'UPDATE')) {
+            if (str_contains($sql, 'GREATEST')) {
+                ++$this->renew_calls;
+                [$expiry, $key, $now] = $args;
+                if ($this->fail_renew_at === $this->renew_calls) {
+                    return 0;
+                }
+                if (!isset($this->rows[$key]) || (int) $this->rows[$key] <= (int) $now) {
+                    return 0;
+                }
+                $this->rows[$key] = (string) max((int) $expiry, (int) $this->rows[$key] + 1);
+                return 1;
+            }
+            if (str_contains($sql, 'LEFT(option_value, 6)')) {
+                $current = $this->rows[$args[1]] ?? '';
+                if (!str_starts_with($current, 'reset:')) {
+                    $this->rows[$args[1]] = (string) $args[0];
+                    return 1;
+                }
+                return 0;
+            }
+            // Exact-value compare-and-swap used by reset release.
+            [$new, $name, $old] = $args;
+            if (($this->rows[$name] ?? null) !== (string) $old) {
+                return 0;
+            }
+            $this->rows[$name] = (string) $new;
+            return 1;
+        }
+
+        return 1;
+    }
+
+    public function get_var(string $sql)
+    {
+        $args = $this->last_args;
+        $this->last_args = [];
+
+        if (str_contains($sql, 'SELECT COUNT(*)')) {
+            $live = 0;
+            foreach ($this->rows as $name => $value) {
+                if (str_starts_with($name, 'oidc_reset_writer_') && (int) $value > (int) $args[1]) {
+                    ++$live;
+                }
+            }
+            return (string) $live;
+        }
+
+        return $this->rows[(string) $args[0]] ?? '0';
+    }
+
+    /** @return list<string> */
+    public function writerRows(): array
+    {
+        return array_values(array_filter(
+            array_keys($this->rows),
+            static fn(string $name): bool => str_starts_with($name, 'oidc_reset_writer_')
+        ));
+    }
+}
 
 /**
  * Tests for the OIDC_Backchannel_Logout class.
@@ -48,6 +178,9 @@ class OIDCBackchannelLogoutTest extends OIDCTestCase
      */
     private OIDC_Backchannel_Logout $handler;
 
+    private mixed $previous_wpdb = null;
+    private LogoutResetFakeWpdb $db;
+
     /**
      * Set up test environment.
      */
@@ -57,10 +190,50 @@ class OIDCBackchannelLogoutTest extends OIDCTestCase
 
         WP_Session_Tokens::reset();
 
+        $this->previous_wpdb = $GLOBALS['wpdb'] ?? null;
+        $this->db = new LogoutResetFakeWpdb();
+        $GLOBALS['wpdb'] = $this->db;
+
         $this->client = Mockery::mock(OIDC_Client::class);
         $this->token_manager = Mockery::mock(OIDC_Token_Manager::class);
 
         $this->handler = new OIDC_Backchannel_Logout($this->client, $this->token_manager);
+    }
+
+    protected function tearDown(): void
+    {
+        $GLOBALS['wpdb'] = $this->previous_wpdb;
+        parent::tearDown();
+    }
+
+    /**
+     * Stub user lookup by subject to resolve to the given user and allow cleanup.
+     */
+    private function stubSubjectUser(WP_User $user, array $tracked_sids = []): void
+    {
+        Functions\when('get_users')->alias(function ($args) use ($user) {
+            return OIDC_User_Index::subject_index_key('user-123-abc') === $args['meta_key'] ? [$user] : [];
+        });
+        Functions\when('get_user_meta')->alias(function ($user_id, $key, $single = false) use ($tracked_sids) {
+            return 'oidc_subject' === $key ? 'user-123-abc' : ('oidc_sid_hash' === $key ? $tracked_sids : []);
+        });
+    }
+
+    /**
+     * Capture error_log output for the duration of a callback.
+     */
+    private function captureErrorLog(callable $run): string
+    {
+        $file = tempnam(sys_get_temp_dir(), 'oidc_logout_log_');
+        $previous = ini_set('error_log', $file);
+        try {
+            $run();
+        } finally {
+            ini_set('error_log', (string) $previous);
+        }
+        $contents = (string) file_get_contents($file);
+        unlink($file);
+        return $contents;
     }
 
     /**
@@ -424,6 +597,7 @@ class OIDCBackchannelLogoutTest extends OIDCTestCase
         $this->assertInstanceOf(WP_Error::class, $result);
         $this->assertSame([], WP_Session_Tokens::$destroyed_user_ids);
         $this->assertFalse($meta_deleted);
+        $this->assertSame([], $this->db->writerRows());
     }
 
     /**
@@ -447,5 +621,265 @@ class OIDCBackchannelLogoutTest extends OIDCTestCase
 
         $this->assertTrue($result);
         $this->assertSame([], WP_Session_Tokens::$destroyed_user_ids);
+        $this->assertSame([], $this->db->writerRows());
+    }
+
+    /**
+     * A valid token arriving while a reset holds the claim still validates,
+     * returns 200 (true) without cleanup, and leaves reset ownership intact.
+     */
+    public function testValidTokenDuringBusyResetReturnsTrueAfterValidationWithoutCleanup(): void
+    {
+        $reset_owner = OIDC_Reset_Guard::begin_reset();
+        $this->assertIsString($reset_owner);
+
+        $this->client
+            ->shouldReceive('validate_logout_token')
+            ->with('valid.token.here')
+            ->once()
+            ->andReturn($this->logoutClaims());
+
+        $meta_deleted = false;
+        Functions\when('delete_user_meta')->alias(function () use (&$meta_deleted) {
+            $meta_deleted = true;
+            return true;
+        });
+        $this->token_manager->shouldNotReceive('clear_tokens');
+
+        $result = $this->handler->handle_logout_token('valid.token.here');
+
+        $this->assertTrue($result);
+        $this->assertSame([], WP_Session_Tokens::$destroyed_user_ids);
+        $this->assertFalse($meta_deleted);
+        $this->assertSame([], $this->db->writerRows());
+        $this->assertTrue(OIDC_Reset_Guard::end_reset($reset_owner));
+    }
+
+    /**
+     * Validation errors are preserved even while a reset blocks writers.
+     */
+    public function testInvalidTokenDuringBusyResetStillReturnsWpError(): void
+    {
+        $reset_owner = OIDC_Reset_Guard::begin_reset();
+        $this->assertIsString($reset_owner);
+        $error = new WP_Error('oidc_error', 'Invalid logout token signature.');
+
+        $this->client
+            ->shouldReceive('validate_logout_token')
+            ->once()
+            ->andReturn($error);
+        $this->token_manager->shouldNotReceive('clear_tokens');
+
+        $result = $this->handler->handle_logout_token('forged.token.here');
+
+        $this->assertSame($error, $result);
+        $this->assertSame([], WP_Session_Tokens::$destroyed_user_ids);
+        $this->assertSame([], $this->db->writerRows());
+        $this->assertTrue(OIDC_Reset_Guard::end_reset($reset_owner));
+    }
+
+    /**
+     * Deterministic delayed logout: validation stalls across a full reset and a
+     * fresh post-reset login. The stale generation is rejected by begin_write()
+     * and the new session and tokens survive untouched.
+     */
+    public function testDelayedLogoutAcrossResetLeavesNewSessionAndTokensUntouched(): void
+    {
+        Functions\when('delete_user_meta')->justReturn(true);
+
+        $initial_gen = str_repeat('a', 32);
+        $this->db->rows['oidc_reset_generation'] = $initial_gen;
+        $this->db->rows['oidc_reset_writer_expired'] = (string) ( time() - 10 );
+
+        WP_Session_Tokens::$sessions[42] = ['old-session' => ['expiration' => time() + 3600]];
+
+        $lookups = 0;
+        Functions\when('get_users')->alias(function () use (&$lookups) {
+            ++$lookups;
+            return [];
+        });
+
+        $reset_completed = false;
+        $this->client
+            ->shouldReceive('validate_logout_token')
+            ->once()
+            ->andReturnUsing(function () use (&$reset_completed) {
+                // Generation was captured before this slow validation. Run the
+                // entire reset while token validation is still in flight.
+                $reset_owner = OIDC_Reset_Guard::begin_reset();
+                if (null === $reset_owner) {
+                    throw new \RuntimeException('Expected reset to acquire while logout is validating');
+                }
+                // Reset finishes; then a brand-new login authenticates under
+                // the post-reset generation before validation returns.
+                OIDC_Reset_Guard::end_reset($reset_owner);
+                WP_Session_Tokens::$sessions[42] = ['new-session' => ['expiration' => time() + 3600]];
+                $reset_completed = true;
+                return $this->logoutClaims();
+            });
+
+        $this->token_manager->shouldNotReceive('clear_tokens');
+
+        $result = null;
+        $log = $this->captureErrorLog(function () use (&$result) {
+            $result = $this->handler->handle_logout_token('delayed.token.here');
+        });
+
+        $this->assertTrue($result);
+        $this->assertTrue($reset_completed);
+        $this->assertNotSame($initial_gen, $this->db->rows['oidc_reset_generation']);
+        $this->assertArrayHasKey('new-session', WP_Session_Tokens::$sessions[42] ?? []);
+        $this->assertSame([], WP_Session_Tokens::$destroyed_user_ids);
+        $this->assertSame(0, $lookups, 'Stale logout must stop before identity lookups');
+        $this->assertSame([], $this->db->writerRows());
+        $this->assertArrayNotHasKey('oidc_reset_writer_expired', $this->db->rows);
+        $this->assertStringNotContainsString('terminated sessions', $log);
+    }
+
+    /**
+     * A reset claim starting between generation() and begin_write() also skips
+     * cleanup and leaves no orphaned writer row behind.
+     */
+    public function testResetClaimBeforeWriterInsertReturnsTrueWithoutCleanup(): void
+    {
+        $this->client
+            ->shouldReceive('validate_logout_token')
+            ->once()
+            ->andReturn($this->logoutClaims());
+        $this->token_manager->shouldNotReceive('clear_tokens');
+
+        $lookups = 0;
+        Functions\when('get_users')->alias(function () use (&$lookups) {
+            ++$lookups;
+            return [];
+        });
+
+        $this->db->after_writer_insert = static function (LogoutResetFakeWpdb $db): void {
+            $db->rows['oidc_reset_generation'] = 'reset:' . ( time() + 600 ) . ':owner:nonce';
+        };
+
+        $result = $this->handler->handle_logout_token('valid.token.here');
+
+        $this->assertTrue($result);
+        $this->assertSame([], WP_Session_Tokens::$destroyed_user_ids);
+        $this->assertSame(0, $lookups);
+        $this->assertSame([], $this->db->writerRows());
+    }
+
+    /**
+     * Run logout with renew_write() failing on the given 1-based renewal call.
+     */
+    private function runWithRenewalFailureAt(int $fail_at, array $tracked = []): \stdClass
+    {
+        $state = new \stdClass();
+        $state->cleared = 0;
+        $state->deleted = [];
+
+        $this->stubSubjectUser($this->makeUser(42), $tracked);
+        Functions\when('delete_user_meta')->alias(function ($uid, $key) use ($state) {
+            $state->deleted[] = $key;
+            return true;
+        });
+
+        $this->client
+            ->shouldReceive('validate_logout_token')
+            ->once()
+            ->andReturn($this->logoutClaims());
+        $this->token_manager
+            ->shouldReceive('clear_tokens')
+            ->zeroOrMoreTimes()
+            ->andReturnUsing(function () use ($state) {
+                ++$state->cleared;
+            });
+
+        $this->db->fail_renew_at = $fail_at;
+
+        $state->log = $this->captureErrorLog(function () use ($state) {
+            $state->result = $this->handler->handle_logout_token('valid.token.here');
+        });
+
+        return $state;
+    }
+
+    public function testRenewalLossBeforeDestroyAllSkipsCleanupAndReleasesWriter(): void
+    {
+        $state = $this->runWithRenewalFailureAt(1);
+
+        $this->assertTrue($state->result);
+        $this->assertSame([], WP_Session_Tokens::$destroyed_user_ids);
+        $this->assertSame(0, $state->cleared);
+        $this->assertSame([], $state->deleted);
+        $this->assertSame([], $this->db->writerRows());
+        $this->assertStringNotContainsString('terminated sessions', $state->log);
+    }
+
+    public function testRenewalLossBeforeClearTokensStopsBeforeTokensAndMeta(): void
+    {
+        $state = $this->runWithRenewalFailureAt(2);
+
+        $this->assertTrue($state->result);
+        $this->assertSame([42], WP_Session_Tokens::$destroyed_user_ids);
+        $this->assertSame(0, $state->cleared);
+        $this->assertSame([], $state->deleted);
+        $this->assertSame([], $this->db->writerRows());
+        $this->assertStringNotContainsString('terminated sessions', $state->log);
+    }
+
+    public function testRenewalLossBeforeSidDeletionStopsBeforeMetaAndIndex(): void
+    {
+        $hashes = [hash('sha256', 'sid-1'), hash('sha256', 'sid-2')];
+        $state = $this->runWithRenewalFailureAt(3, $hashes);
+
+        $this->assertTrue($state->result);
+        $this->assertSame([42], WP_Session_Tokens::$destroyed_user_ids);
+        $this->assertSame(1, $state->cleared);
+        $this->assertSame([], $state->deleted);
+        $this->assertSame([], $this->db->writerRows());
+        $this->assertStringNotContainsString('terminated sessions', $state->log);
+    }
+
+    public function testRenewalLossDuringUnindexStopsRemainingUnindexesAndReleases(): void
+    {
+        $hash1 = hash('sha256', 'sid-1');
+        $hash2 = hash('sha256', 'sid-2');
+        // Renewals: 1 destroy_all, 2 clear_tokens, 3 legacy delete, 4 first
+        // unindex (succeeds), 5 second unindex (fails).
+        $state = $this->runWithRenewalFailureAt(5, [$hash1, $hash2]);
+
+        $this->assertTrue($state->result);
+        $this->assertSame(1, $state->cleared);
+        $this->assertSame(
+            ['oidc_sid_hash', OIDC_User_Index::sid_index_key($hash1)],
+            $state->deleted
+        );
+        $this->assertSame([], $this->db->writerRows());
+        $this->assertStringNotContainsString('terminated sessions', $state->log);
+    }
+
+    /**
+     * Writer slot is released after a full successful cleanup including all
+     * unindex renewals.
+     */
+    public function testWriterReleasedAfterFullCleanupWithUnindex(): void
+    {
+        $hash1 = hash('sha256', 'sid-1');
+        $hash2 = hash('sha256', 'sid-2');
+        $user = $this->makeUser(42);
+        $this->stubSubjectUser($user, [$hash1, $hash2]);
+
+        $deleted = [];
+        Functions\when('delete_user_meta')->alias(function ($uid, $key) use (&$deleted) {
+            $deleted[] = $key;
+            return true;
+        });
+        $this->client->shouldReceive('validate_logout_token')->once()->andReturn($this->logoutClaims());
+        $this->token_manager->shouldReceive('clear_tokens')->with(42)->once();
+
+        $this->assertTrue($this->handler->handle_logout_token('valid.token.here'));
+        $this->assertSame(
+            ['oidc_sid_hash', OIDC_User_Index::sid_index_key($hash1), OIDC_User_Index::sid_index_key($hash2)],
+            $deleted
+        );
+        $this->assertSame([], $this->db->writerRows());
     }
 }
