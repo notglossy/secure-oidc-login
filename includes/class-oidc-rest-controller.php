@@ -141,6 +141,11 @@ class OIDC_REST_Controller extends WP_REST_Controller {
 				return $this->backchannel_response( null, 200 );
 			}
 
+			// Guard/database failures are transient server-side outages, not invalid tokens.
+			if ( 'oidc_reset_unavailable' === $result->get_error_code() ) {
+				return $this->backchannel_response( array( 'error' => 'temporarily_unavailable' ), 503 );
+			}
+
 			// A provider key-fetch failure is not evidence of an invalid token.
 			if ( 'jwks_fetch' === $result->get_error_code() ) {
 				return $this->backchannel_response( array( 'error' => 'invalid_request' ), 400 );

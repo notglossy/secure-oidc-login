@@ -122,6 +122,91 @@ class OIDCTokenManagerTest extends OIDCTestCase
     }
 
     /**
+     * Test store_tokens receipt contains exact changed values for every metadata key.
+     */
+    public function testStoreTokensReceiptContainsAllChangedMetadata(): void
+    {
+        $user_id = 123;
+        $tokens = [
+            'access_token' => 'plain-access-secret',
+            'id_token' => 'plain-id-secret',
+            'refresh_token' => 'plain-refresh-secret',
+            'expires_in' => 1800,
+        ];
+
+        $stored_meta = [];
+        Functions\when('update_user_meta')->alias(function ($uid, $key, $value) use (&$stored_meta, $user_id) {
+            if ($uid === $user_id) {
+                $stored_meta[$key] = $value;
+            }
+            return 42;
+        });
+
+        $written = [];
+        $result = $this->manager->store_tokens($user_id, $tokens, $written);
+
+        $this->assertTrue($result);
+        $this->assertSame($stored_meta, $written);
+        $this->assertSame(
+            [
+                'oidc_access_token',
+                'oidc_token_expires_at',
+                'oidc_id_token',
+                'oidc_refresh_token',
+                'oidc_refresh_token_hash',
+            ],
+            array_keys($written)
+        );
+        $this->assertIsInt($written['oidc_token_expires_at']);
+        $this->assertSame(hash('sha256', $tokens['refresh_token']), $written['oidc_refresh_token_hash']);
+        $serialized = serialize($written);
+        $this->assertStringNotContainsString($tokens['access_token'], $serialized);
+        $this->assertStringNotContainsString($tokens['id_token'], $serialized);
+        $this->assertStringNotContainsString($tokens['refresh_token'], $serialized);
+    }
+
+    /**
+     * Test store_tokens receipt omits unchanged (false-returning) metadata writes.
+     */
+    public function testStoreTokensReceiptOmitsUnchangedMetadata(): void
+    {
+        $user_id = 123;
+        $tokens = [
+            'access_token' => 'test-access-token',
+            'id_token' => 'test-id-token',
+            'refresh_token' => 'test-refresh-token',
+        ];
+
+        $unchanged = [
+            'oidc_token_expires_at',
+            'oidc_id_token',
+            'oidc_refresh_token_hash',
+        ];
+        Functions\when('update_user_meta')->alias(function ($uid, $key, $value) use ($unchanged) {
+            return in_array($key, $unchanged, true) ? false : true;
+        });
+
+        $written = [];
+        $result = $this->manager->store_tokens($user_id, $tokens, $written);
+
+        $this->assertTrue($result);
+        $this->assertSame(
+            [
+                'oidc_access_token',
+                'oidc_refresh_token',
+            ],
+            array_keys($written)
+        );
+        $this->assertStringStartsWith('enc:v3:', $written['oidc_access_token']);
+        $this->assertStringStartsWith('enc:v3:', $written['oidc_refresh_token']);
+
+        Functions\when('update_user_meta')->justReturn(false);
+        $all_unchanged = [];
+        $this->assertTrue($this->manager->store_tokens($user_id, $tokens, $all_unchanged));
+        $this->assertSame([], $all_unchanged);
+    }
+
+    /**
      * Test get_access_token returns decrypted token.
      */
     public function testGetAccessTokenReturnsDecrypted(): void

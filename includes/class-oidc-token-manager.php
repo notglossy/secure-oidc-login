@@ -81,9 +81,10 @@ class OIDC_Token_Manager {
 	 *                                      - id_token (optional for refresh)
 	 *                                      - refresh_token (optional)
 	 *                                      - expires_in (optional, defaults to 3600).
+	 * @param array<string, string|int>|null $written      Optional receipt populated with metadata values written by this call.
 	 * @return true|WP_Error True on success, WP_Error on encryption failure.
 	 */
-	public function store_tokens( int $user_id, array $tokens ): bool|WP_Error {
+	public function store_tokens( int $user_id, array $tokens, ?array &$written = null ): bool|WP_Error {
 		// Validate required fields
 		if ( empty( $tokens['access_token'] ) ) {
 			return new WP_Error(
@@ -101,12 +102,12 @@ class OIDC_Token_Manager {
 				__( 'Failed to encrypt access token.', 'secure-oidc-login' )
 			);
 		}
-		update_user_meta( $user_id, self::META_ACCESS_TOKEN, $encrypted_access );
+		$this->update_token_meta( $user_id, self::META_ACCESS_TOKEN, $encrypted_access, $written );
 
 		// Store expiration timestamp
 		$expires_in = isset( $tokens['expires_in'] ) ? (int) $tokens['expires_in'] : self::DEFAULT_EXPIRES_IN;
 		$expires_at = time() + $expires_in;
-		update_user_meta( $user_id, self::META_EXPIRES_AT, $expires_at );
+		$this->update_token_meta( $user_id, self::META_EXPIRES_AT, $expires_at, $written );
 
 		// Encrypt and store ID token if present
 		if ( ! empty( $tokens['id_token'] ) ) {
@@ -118,7 +119,7 @@ class OIDC_Token_Manager {
 					__( 'Failed to encrypt ID token.', 'secure-oidc-login' )
 				);
 			}
-			update_user_meta( $user_id, self::META_ID_TOKEN, $encrypted_id );
+			$this->update_token_meta( $user_id, self::META_ID_TOKEN, $encrypted_id, $written );
 		}
 
 		// Encrypt and store refresh token if present
@@ -131,14 +132,29 @@ class OIDC_Token_Manager {
 					__( 'Failed to encrypt refresh token.', 'secure-oidc-login' )
 				);
 			}
-			update_user_meta( $user_id, self::META_REFRESH_TOKEN, $encrypted_refresh );
+			$this->update_token_meta( $user_id, self::META_REFRESH_TOKEN, $encrypted_refresh, $written );
 
 			// Store hash for rotation detection
 			$refresh_hash = $this->hash_token( $tokens['refresh_token'] );
-			update_user_meta( $user_id, self::META_REFRESH_TOKEN_HASH, $refresh_hash );
+			$this->update_token_meta( $user_id, self::META_REFRESH_TOKEN_HASH, $refresh_hash, $written );
 		}
 
 		return true;
+	}
+
+	/**
+	 * Update token metadata and record changed values when a receipt is requested.
+	 *
+	 * @param int                        $user_id   The WordPress user ID.
+	 * @param string                     $meta_key  Metadata key.
+	 * @param string|int                 $value     Value to store.
+	 * @param array<string, string|int>|null $written Optional write receipt.
+	 */
+	private function update_token_meta( int $user_id, string $meta_key, string|int $value, ?array &$written ): void {
+		$updated = update_user_meta( $user_id, $meta_key, $value );
+		if ( false !== $updated && null !== $written ) {
+			$written[ $meta_key ] = $value;
+		}
 	}
 
 	/**

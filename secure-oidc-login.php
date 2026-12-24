@@ -1101,15 +1101,25 @@ class Secure_OIDC_Login {
 			return 'rate_limited';
 		}
 
+		$written  = array();
+		$new_mids = array();
 		try {
 			if ( ! OIDC_Reset_Guard::renew_write( $writer ) ) {
 				return 'session_expired';
 			}
-			$store_result = $this->token_manager->store_tokens( $user_id, $tokens_to_store );
+			$store_result = $this->token_manager->store_tokens( $user_id, $tokens_to_store, $written );
 			if ( is_wp_error( $store_result ) ) {
+				$this->rollback_login_metadata( $user_id, $written, $new_mids );
 				// SECURITY: Fail authentication if encryption fails - never store plaintext tokens
 				OIDC_Token_Crypto::log_error( 'Token storage failed: ' . $store_result->get_error_message() );
 				return 'token_storage_failed';
+			}
+
+			// Check the writer immediately after storage, before dropping any stale
+			// refresh token, so an aborted sign-in leaves prior grants intact.
+			if ( ! OIDC_Reset_Guard::renew_write( $writer ) ) {
+				$this->rollback_login_metadata( $user_id, $written, $new_mids );
+				return 'session_expired';
 			}
 
 			// store_tokens() only writes meta keys present in its argument. Once the
@@ -1121,16 +1131,19 @@ class Secure_OIDC_Login {
 			}
 
 			if ( ! OIDC_Reset_Guard::renew_write( $writer ) ) {
+				$this->rollback_login_metadata( $user_id, $written, $new_mids );
 				return 'session_expired';
 			}
 
 			// Record the IdP session ID (sid claim) so a back-channel logout token
 			// carrying only sid can be mapped back to this user.
-			OIDC_Backchannel_Logout::store_session_id( $user_id, $id_token_claims );
+			OIDC_Backchannel_Logout::store_session_id( $user_id, $id_token_claims, $new_mids );
 
 			wp_set_current_user( $user_id );
 			// set_current_user runs third-party hooks before cookie issuance.
 			if ( ! OIDC_Reset_Guard::renew_write( $writer ) ) {
+				$this->rollback_login_metadata( $user_id, $written, $new_mids );
+				wp_set_current_user( 0 );
 				return 'session_expired';
 			}
 			$issued_token = '';
@@ -1155,12 +1168,34 @@ class Secure_OIDC_Login {
 				if ( '' !== $issued_token ) {
 					WP_Session_Tokens::get_instance( $user_id )->destroy( $issued_token );
 				}
+				$this->rollback_login_metadata( $user_id, $written, $new_mids );
 				wp_set_current_user( 0 );
 				return 'session_expired';
 			}
 			return '';
 		} finally {
 			$this->token_refresh->release_session_lock( $user_id, $owner );
+		}
+	}
+
+	/**
+	 * Undo only the token values and SID/index rows this attempt inserted.
+	 *
+	 * Matching the exact stored value leaves credentials written by a successor
+	 * untouched, and deleting by meta ID leaves pre-existing or successor SIDs untouched.
+	 *
+	 * @param int                      $user_id   The user ID.
+	 * @param array<string, string|int> $written    Receipt of metadata values written by this attempt.
+	 * @param list<int>                $new_mids  Meta IDs inserted by this attempt.
+	 */
+	private function rollback_login_metadata( int $user_id, array $written, array $new_mids ): void {
+		foreach ( $written as $meta_key => $meta_value ) {
+			if ( ! empty( $meta_value ) ) {
+				delete_user_meta( $user_id, (string) $meta_key, $meta_value );
+			}
+		}
+		foreach ( $new_mids as $mid ) {
+			delete_metadata_by_mid( 'user', $mid );
 		}
 	}
 

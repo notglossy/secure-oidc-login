@@ -1363,7 +1363,28 @@ class OIDCRestControllerTest extends OIDCTestCase
         $request = $this->createMock(WP_REST_Request::class);
         $request->method('get_param')->willReturn('forged.logout.token');
 
-        $result = $controller->backchannel_logout($request);
+        $previous_wpdb = $GLOBALS['wpdb'] ?? null;
+        $GLOBALS['wpdb'] = new class {
+            public string $options = 'wp_options';
+            public function prepare(string $query, ...$args): string
+            {
+                return $query;
+            }
+            public function query(string $sql): int
+            {
+                return 1;
+            }
+            public function get_var(string $sql): string
+            {
+                return '0';
+            }
+        };
+
+        try {
+            $result = $controller->backchannel_logout($request);
+        } finally {
+            $GLOBALS['wpdb'] = $previous_wpdb;
+        }
 
         $this->assertSame(400, $result->get_status());
         $this->assertSame(['error' => 'invalid_request'], $result->get_data());
@@ -1420,6 +1441,34 @@ class OIDCRestControllerTest extends OIDCTestCase
 
         $this->assertSame(400, $result->get_status());
         $this->assertCount(1, $recorded, 'A request without logout_token must record a rate-limit attempt.');
+    }
+
+    /**
+     * A reset-guard/database failure returns a retryable 503 without leaking
+     * internal details or counting as an invalid-token attempt.
+     */
+    public function testBackchannelLogoutResetUnavailableReturns503WithoutRateLimitRecord(): void
+    {
+        Functions\when('get_option')->justReturn(['enable_backchannel_logout' => true]);
+
+        $recorded = [];
+        Functions\when('set_transient')->alias(static function ($key, $value) use (&$recorded) {
+            $recorded[] = $key;
+            return true;
+        });
+
+        [$controller, $request] = $this->buildBackchannelScenario(
+            new WP_Error('oidc_reset_unavailable', 'Reset generation read failed for option oidc_reset_generation.'),
+            'valid.logout.token'
+        );
+
+        $result = $controller->backchannel_logout($request);
+
+        $this->assertSame(503, $result->get_status());
+        $this->assertSame(['error' => 'temporarily_unavailable'], $result->get_data());
+        $this->assertStringNotContainsString('oidc_reset_generation', (string) json_encode($result->get_data()));
+        $this->assertSame('no-store', $result->get_headers()['Cache-Control'] ?? null);
+        $this->assertSame([], $recorded, 'A reset guard failure must not record a rate-limit attempt.');
     }
 
     /**

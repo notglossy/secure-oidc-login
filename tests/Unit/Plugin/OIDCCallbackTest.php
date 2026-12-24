@@ -365,16 +365,35 @@ class OIDCCallbackTest extends OIDCTestCase
             });
         $this->setPluginProperty('user_handler', $handler);
         $manager = $this->createMock(OIDC_Token_Manager::class);
-        $manager->expects($this->once())->method('store_tokens')->willReturnCallback(function () {
+        $rolledBack = [];
+        $manager->expects($this->once())->method('store_tokens')->willReturnCallback(function ($userId, $tokens, &$written = null) {
+            $written = [
+                OIDC_Token_Manager::META_ACCESS_TOKEN => 'receipt-access-ciphertext',
+                OIDC_Token_Manager::META_ID_TOKEN => 'receipt-id-ciphertext',
+            ];
             $this->guardDb->liveWriters = [];
             return true;
         });
         $this->setPluginProperty('token_manager', $manager);
         $refresh = $this->createMock(OIDC_Token_Refresh::class);
         $refresh->expects($this->once())->method('acquire_session_lock')->with(42)->willReturn('session-owner');
-        $refresh->expects($this->once())->method('release_session_lock')->with(42, 'session-owner');
+        $refresh->expects($this->once())->method('release_session_lock')->with(42, 'session-owner')
+            ->willReturnCallback(function () use (&$rolledBack) {
+                $this->assertSame([
+                    OIDC_Token_Manager::META_ACCESS_TOKEN => 'receipt-access-ciphertext',
+                    OIDC_Token_Manager::META_ID_TOKEN => 'receipt-id-ciphertext',
+                ], $rolledBack, 'Written token receipts rolled back before releasing session lock');
+                $this->assertFalse($this->guardDb->writerReleased, 'Session lock released before writer end_write');
+            });
         $this->setPluginProperty('token_refresh', $refresh);
 
+        // Alias overrides the stub installed by prepareUserinfoStage(), which would shadow expect().
+        Functions\when('delete_user_meta')->alias(function ($userId, $key, $value = null) use (&$rolledBack) {
+            $this->assertSame(42, $userId);
+            $this->assertNotNull($value, 'Rollback must pass exact written value, not broad key deletion');
+            $rolledBack[$key] = $value;
+            return true;
+        });
         Functions\expect('delete_metadata_by_mid')->once()->with('user', 888)
             ->andReturnUsing(function () {
                 $this->assertFalse($this->guardDb->writerReleased, 'Subject rollback must run before end_write().');
@@ -432,8 +451,11 @@ class OIDCCallbackTest extends OIDCTestCase
             return $user;
         });
         $tokenManager = $this->createMock(OIDC_Token_Manager::class);
-        $tokenManager->expects($this->once())->method('store_tokens')->willReturnCallback(function () {
+        $tokenManager->expects($this->once())->method('store_tokens')->willReturnCallback(function ($userId, $tokens, &$written = null) {
             $this->assertCount(1, $this->guardDb->liveWriters, 'Writer must be held during token storage.');
+            $written = [
+                OIDC_Token_Manager::META_ACCESS_TOKEN => 'success-access-ciphertext',
+            ];
             return true;
         });
         $tokenRefresh = $this->createMock(OIDC_Token_Refresh::class);

@@ -316,16 +316,104 @@ class OIDCSessionLogoutTest extends OIDCTestCase
         $this->assertSame([42], WP_Session_Tokens::$destroyed_user_ids);
     }
 
-    private function invokeEstablishLoginSession(array $tokensToStore, bool $remember = true): string
+    private array $metaRows = [];
+    private int $nextMetaId = 1000;
+    private array $deletedMids = [];
+
+    private function invokeEstablishLoginSession(array $tokensToStore, bool $remember = true, array $claims = []): string
     {
         $user = new \WP_User(42, 'alice', 'alice@example.com');
         $method = (new ReflectionClass(Secure_OIDC_Login::class))->getMethod('establish_login_session');
         $writer = \OIDC_Reset_Guard::begin_write();
         try {
-            return $method->invoke($this->plugin, $user, $tokensToStore, [], $remember, $writer);
+            return $method->invoke($this->plugin, $user, $tokensToStore, $claims, $remember, $writer);
         } finally {
             \OIDC_Reset_Guard::end_write($writer);
         }
+    }
+
+    /**
+     * Model user_meta rows with real meta IDs so receipt-based rollback is realistic.
+     */
+    private function stubUserMetaRows(): void
+    {
+        $this->metaRows = [];
+        $this->deletedMids = [];
+        foreach ($this->meta[42] ?? [] as $key => $value) {
+            $this->metaRows[++$this->nextMetaId] = ['user_id' => 42, 'key' => $key, 'value' => $value];
+        }
+
+        Functions\when('get_user_meta')->alias(function ($id, $key, $single = true) {
+            $matches = [];
+            foreach ($this->metaRows as $row) {
+                if ($row['user_id'] === (int) $id && $row['key'] === $key) {
+                    $matches[] = $row['value'];
+                }
+            }
+            return $single ? ($matches[0] ?? '') : $matches;
+        });
+        Functions\when('update_user_meta')->alias(function ($id, $key, $value) {
+            foreach ($this->metaRows as $mid => $row) {
+                if ($row['user_id'] === (int) $id && $row['key'] === $key) {
+                    $this->metaRows[$mid]['value'] = $value;
+                    $this->meta[(int) $id][$key] = $value;
+                    return true;
+                }
+            }
+            $mid = ++$this->nextMetaId;
+            $this->metaRows[$mid] = ['user_id' => (int) $id, 'key' => $key, 'value' => $value];
+            $this->meta[(int) $id][$key] = $value;
+            return $mid;
+        });
+        Functions\when('add_user_meta')->alias(function ($id, $key, $value) {
+            $mid = ++$this->nextMetaId;
+            $this->metaRows[$mid] = ['user_id' => (int) $id, 'key' => $key, 'value' => $value];
+            return $mid;
+        });
+        Functions\when('delete_user_meta')->alias(function ($id, $key, ...$rest) {
+            $hasValue = !empty($rest);
+            $value = $rest[0] ?? null;
+            foreach ($this->metaRows as $mid => $row) {
+                if ($row['user_id'] === (int) $id && $row['key'] === $key && (!$hasValue || $row['value'] === $value)) {
+                    unset($this->metaRows[$mid]);
+                }
+            }
+            $remaining = [];
+            foreach ($this->metaRows as $row) {
+                if ($row['user_id'] === (int) $id && $row['key'] === $key) {
+                    $remaining[] = $row['value'];
+                }
+            }
+            if ($remaining) {
+                $this->meta[(int) $id][$key] = $remaining[0];
+            } else {
+                unset($this->meta[(int) $id][$key]);
+            }
+            return true;
+        });
+        Functions\when('delete_metadata_by_mid')->alias(function ($type, $mid) {
+            $this->deletedMids[] = $mid;
+            if ('user' !== $type || !isset($this->metaRows[$mid])) {
+                return false;
+            }
+            $row = $this->metaRows[$mid];
+            unset($this->metaRows[$mid]);
+            if (($this->meta[$row['user_id']][$row['key']] ?? null) === $row['value']) {
+                unset($this->meta[$row['user_id']][$row['key']]);
+            }
+            return true;
+        });
+    }
+
+    private function metaRowValues(string $key): array
+    {
+        $values = [];
+        foreach ($this->metaRows as $row) {
+            if ($row['user_id'] === 42 && $row['key'] === $key) {
+                $values[] = $row['value'];
+            }
+        }
+        return $values;
     }
 
     private function setTokenRefresh(object $refresh): void
@@ -434,9 +522,16 @@ class OIDCSessionLogoutTest extends OIDCTestCase
     public function testLoginWriterLossAfterCookieDestroysOnlyIssuedSessionAndClearsCurrentUser(): void
     {
         $this->stubActionBus();
+        $this->stubUserMetaRows();
         $db = $this->useWriterControlledWpdb();
         WP_Session_Tokens::$sessions[42]['prior-session'] = ['expiration' => time() + 3600];
         WP_Session_Tokens::$sessions[7]['other-user-session'] = ['expiration' => time() + 3600];
+
+        \OIDC_Backchannel_Logout::store_session_id(42, ['sid' => 'prior-sid']);
+        $priorSidHash = hash('sha256', 'prior-sid');
+        $newSidHash = hash('sha256', 'cookie-loss-sid');
+        $successorSidHash = hash('sha256', 'successor-sid');
+        $priorMids = array_keys($this->metaRows);
 
         $held = false;
         $refresh = Mockery::mock(OIDC_Token_Refresh::class);
@@ -445,7 +540,9 @@ class OIDCSessionLogoutTest extends OIDCTestCase
             return 'owner-cookie-loss';
         });
         $refresh->shouldReceive('release_session_lock')->once()->with(42, 'owner-cookie-loss')
-            ->andReturnUsing(function () use (&$held) {
+            ->andReturnUsing(function () use (&$held, $newSidHash) {
+                // Token/SID rollback and session destruction must precede lock release.
+                $this->assertNotContains($newSidHash, $this->metaRowValues('oidc_sid_hash'));
                 $this->assertSame([], WP_Session_Tokens::$destroyed_user_ids);
                 $held = false;
             });
@@ -455,21 +552,30 @@ class OIDCSessionLogoutTest extends OIDCTestCase
         Functions\when('wp_set_current_user')->alias(function ($id) use (&$currentUsers) {
             $currentUsers[] = $id;
         });
-        Functions\when('wp_set_auth_cookie')->alias(function ($id, $remember) use ($db) {
+        $successorMid = null;
+        Functions\when('wp_set_auth_cookie')->alias(function ($id, $remember) use ($db, &$successorMid) {
             $this->assertSame(42, $id);
             $this->assertFalse($remember, 'Remember flag must pass through unchanged');
             WP_Session_Tokens::$sessions[42]['issued-token'] = ['expiration' => time() + 3600];
             do_action('set_auth_cookie', 'auth-cookie-value', time() + 3600, time() + 3600, 42, 'auth', 'issued-token');
             // A hook issuing a cookie for someone else must not overwrite capture.
             do_action('set_auth_cookie', 'foreign-cookie', time() + 3600, time() + 3600, 99, 'auth', 'foreign-token');
-            // Simulate a reset completing during cookie issuance (writer row gone).
+            // Simulate a reset completing during cookie issuance (writer row gone),
+            // followed immediately by a successor login writing its own credentials.
             $db->drop_writer_updates = true;
+            update_user_meta(42, OIDC_Token_Manager::META_ACCESS_TOKEN, 'successor-access-ciphertext');
+            $successorMid = add_user_meta(42, 'oidc_sid_hash', hash('sha256', 'successor-sid'));
+            update_user_meta(42, \OIDC_User_Index::sid_index_key(hash('sha256', 'successor-sid')), '1');
             return true;
         });
 
         $log = tmpfile();
         ini_set('error_log', stream_get_meta_data($log)['uri']);
-        $result = $this->invokeEstablishLoginSession(['access_token' => 'new-access'], false);
+        $result = $this->invokeEstablishLoginSession(
+            ['access_token' => 'new-access', 'id_token' => 'new-id', 'expires_in' => 3600],
+            false,
+            ['sid' => 'cookie-loss-sid']
+        );
         $logContents = stream_get_contents($log);
         ini_set('error_log', '');
         fclose($log);
@@ -485,6 +591,138 @@ class OIDCSessionLogoutTest extends OIDCTestCase
         $this->assertSame([], $this->actionListeners['set_auth_cookie'] ?? []);
         $this->assertIsString($logContents);
         $this->assertStringNotContainsString('issued-token', $logContents);
+
+        // Unchanged written values (id token) are rolled back; successor's access token survives.
+        $this->assertSame([], $this->metaRowValues(OIDC_Token_Manager::META_ID_TOKEN));
+        $this->assertSame(['successor-access-ciphertext'], $this->metaRowValues(OIDC_Token_Manager::META_ACCESS_TOKEN));
+        // Only this attempt's two new rows (SID + index) are deleted by mid.
+        $this->assertCount(2, $this->deletedMids);
+        $this->assertNotContains($successorMid, $this->deletedMids);
+        foreach ($this->deletedMids as $mid) {
+            $this->assertIsInt($mid);
+            $this->assertNotContains($mid, $priorMids, 'Pre-existing SID or index row must never be deleted by mid');
+        }
+        $sids = $this->metaRowValues('oidc_sid_hash');
+        $this->assertContains($priorSidHash, $sids, 'Unrelated pre-existing SID must survive');
+        $this->assertContains($successorSidHash, $sids, 'Successor SID must survive');
+        $this->assertNotContains($newSidHash, $sids, 'Aborted login SID must be removed');
+        $this->assertSame('1', get_user_meta(42, \OIDC_User_Index::sid_index_key($priorSidHash), true));
+        $this->assertSame('', get_user_meta(42, \OIDC_User_Index::sid_index_key($newSidHash), true));
+        $this->assertSame('1', get_user_meta(42, \OIDC_User_Index::sid_index_key($successorSidHash), true));
+    }
+
+    public function testLoginWriterLossAfterTokenStoreRollsBackBeforeStaleRefreshDeletion(): void
+    {
+        $this->stubUserMetaRows();
+        $db = $this->useWriterControlledWpdb();
+        \OIDC_Backchannel_Logout::store_session_id(42, ['sid' => 'prior-sid']);
+        $priorSidHash = hash('sha256', 'prior-sid');
+        $priorRefreshHash = $this->meta[42][OIDC_Token_Manager::META_REFRESH_TOKEN_HASH];
+
+        $manager = new class($db) extends OIDC_Token_Manager {
+            public function __construct(private object $db)
+            {
+            }
+
+            public function store_tokens(int $user_id, array $tokens, ?array &$written = null): bool|WP_Error
+            {
+                $result = parent::store_tokens($user_id, $tokens, $written);
+                // Reset lands right as token storage finishes.
+                $this->db->drop_writer_updates = true;
+                return $result;
+            }
+        };
+        (new ReflectionClass(Secure_OIDC_Login::class))
+            ->getProperty('token_manager')->setValue($this->plugin, $manager);
+
+        $held = false;
+        $refresh = Mockery::mock(OIDC_Token_Refresh::class);
+        $refresh->shouldReceive('acquire_session_lock')->once()->with(42)->andReturnUsing(function () use (&$held) {
+            $held = true;
+            return 'owner-store-loss';
+        });
+        $refresh->shouldReceive('release_session_lock')->once()->with(42, 'owner-store-loss')
+            ->andReturnUsing(function () use (&$held) {
+                $this->assertSame('', get_user_meta(42, OIDC_Token_Manager::META_ACCESS_TOKEN, true));
+                $held = false;
+            });
+        $this->setTokenRefresh($refresh);
+
+        Functions\expect('wp_set_current_user')->never();
+        Functions\expect('wp_set_auth_cookie')->never();
+
+        // Omitting refresh_token would normally trigger stale refresh deletion next.
+        $result = $this->invokeEstablishLoginSession([
+            'access_token' => 'aborted-access',
+            'id_token' => 'aborted-id',
+            'expires_in' => 3600,
+        ], true, ['sid' => 'aborted-sid']);
+
+        $this->assertSame('session_expired', $result);
+        $this->assertFalse($held);
+        $this->assertSame('', get_user_meta(42, OIDC_Token_Manager::META_ACCESS_TOKEN, true));
+        $this->assertSame('', get_user_meta(42, OIDC_Token_Manager::META_ID_TOKEN, true));
+        $this->assertSame('refresh_token_value', $this->manager->get_refresh_token(42));
+        $this->assertSame($priorRefreshHash, get_user_meta(42, OIDC_Token_Manager::META_REFRESH_TOKEN_HASH, true));
+        $this->assertSame([$priorSidHash], $this->metaRowValues('oidc_sid_hash'));
+        $this->assertSame([], $this->deletedMids, 'No SID rows were inserted before the post-store guard');
+    }
+
+    public function testLoginWriterLossAfterSidAndCurrentUserRollsBackCredentialsAndSids(): void
+    {
+        $this->stubUserMetaRows();
+        $db = $this->useWriterControlledWpdb();
+        \OIDC_Backchannel_Logout::store_session_id(42, ['sid' => 'prior-sid']);
+        $priorSidHash = hash('sha256', 'prior-sid');
+        $newSidHash = hash('sha256', 'fresh-sid');
+        $priorMids = array_keys($this->metaRows);
+
+        $held = false;
+        $refresh = Mockery::mock(OIDC_Token_Refresh::class);
+        $refresh->shouldReceive('acquire_session_lock')->once()->with(42)->andReturnUsing(function () use (&$held) {
+            $held = true;
+            return 'owner-sid-loss';
+        });
+        $refresh->shouldReceive('release_session_lock')->once()->with(42, 'owner-sid-loss')
+            ->andReturnUsing(function () use (&$held, $newSidHash) {
+                $this->assertNotContains($newSidHash, $this->metaRowValues('oidc_sid_hash'));
+                $this->assertSame('', get_user_meta(42, OIDC_Token_Manager::META_ACCESS_TOKEN, true));
+                $held = false;
+            });
+        $this->setTokenRefresh($refresh);
+
+        $currentUsers = [];
+        Functions\when('wp_set_current_user')->alias(function ($id) use (&$currentUsers, $db) {
+            $currentUsers[] = $id;
+            if (42 === $id) {
+                // Identity reset retires this writer during set_current_user hooks.
+                $db->drop_writer_updates = true;
+            }
+        });
+        Functions\expect('wp_set_auth_cookie')->never();
+
+        $result = $this->invokeEstablishLoginSession(
+            ['access_token' => 'new-access', 'id_token' => 'new-id', 'expires_in' => 3600],
+            true,
+            ['sid' => 'fresh-sid']
+        );
+
+        $this->assertSame('session_expired', $result);
+        $this->assertFalse($held);
+        $this->assertSame([42, 0], $currentUsers, 'Current user must be reset after being set on lost writer');
+        $this->assertSame([], WP_Session_Tokens::$destroyed_tokens);
+        $this->assertSame('', get_user_meta(42, OIDC_Token_Manager::META_ACCESS_TOKEN, true));
+        $this->assertSame('', get_user_meta(42, OIDC_Token_Manager::META_ID_TOKEN, true));
+        $this->assertSame([$priorSidHash], $this->metaRowValues('oidc_sid_hash'));
+        $this->assertSame('1', get_user_meta(42, \OIDC_User_Index::sid_index_key($priorSidHash), true));
+        $this->assertSame('', get_user_meta(42, \OIDC_User_Index::sid_index_key($newSidHash), true));
+
+        $this->assertCount(2, $this->deletedMids, 'Both new SID row and new index row deleted by mid');
+        foreach ($this->deletedMids as $mid) {
+            $this->assertIsInt($mid);
+            $this->assertNotContains($mid, $priorMids, 'Pre-existing SID or index row must never be deleted by mid');
+            $this->assertArrayNotHasKey($mid, $this->metaRows);
+        }
     }
 
     public function testLoginCookieListenerRemovedOnSuccessAndCurrentUserKept(): void

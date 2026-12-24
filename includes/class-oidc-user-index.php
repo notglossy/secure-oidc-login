@@ -428,10 +428,11 @@ class OIDC_User_Index {
 	 *
 	 * @param int    $user_id  The WordPress user ID.
 	 * @param string $sid_hash SHA-256 hash of the sid claim value.
-	 * @return void
+	 * @return int|bool Meta ID when a new index row is inserted, true when an
+	 *                  existing row is updated, or false on failure.
 	 */
-	public static function index_sid( int $user_id, string $sid_hash ): void {
-		update_user_meta( $user_id, self::sid_index_key( $sid_hash ), '1' );
+	public static function index_sid( int $user_id, string $sid_hash ): int|bool {
+		return update_user_meta( $user_id, self::sid_index_key( $sid_hash ), '1' );
 	}
 
 	/**

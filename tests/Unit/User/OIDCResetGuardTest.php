@@ -631,4 +631,113 @@ class OIDCResetGuardTest extends OIDCTestCase
         $this->assertCount(2, $this->releaseCalls(), 'Busy abort release retries one transient failure');
         $this->assertMatchesRegularExpression('/^[0-9a-f]{32}$/', $this->db->rows['oidc_reset_generation']);
     }
+
+    public function test_generation_failed_flag_distinguishes_db_errors_from_active_claims(): void
+    {
+        $failed = true;
+        $this->assertSame('0', OIDC_Reset_Guard::generation($failed));
+        $this->assertFalse($failed, 'Successful read clears a previously set failure flag');
+
+        $this->db->rows['oidc_reset_generation'] = 'reset:' . (time() + 600) . ':owner:nonce';
+        $this->assertNull(OIDC_Reset_Guard::generation($failed));
+        $this->assertFalse($failed, 'Active reset claim is busy, not a failure');
+
+        foreach ([null, '', false] as $unreadable) {
+            $this->db->fail_generation = true;
+            if (null !== $unreadable) {
+                $this->db->fail_generation = false;
+                $this->db->rows['oidc_reset_generation'] = $unreadable;
+            }
+            $failed = false;
+            $this->assertNull(OIDC_Reset_Guard::generation($failed));
+            $this->assertTrue($failed, 'Unreadable generation flags failure');
+        }
+        $this->db->fail_generation = false;
+
+        $GLOBALS['wpdb'] = new stdClass();
+        $failed = false;
+        $this->assertNull(OIDC_Reset_Guard::generation($failed));
+        $this->assertTrue($failed, 'Incompatible wpdb flags failure');
+
+        $GLOBALS['wpdb'] = null;
+        $this->assertNull(OIDC_Reset_Guard::generation($failed));
+        $this->assertTrue($failed, 'Missing wpdb flags failure');
+    }
+
+    public function test_begin_write_failed_flag_covers_insert_and_post_insert_read_only(): void
+    {
+        $failed = false;
+        $this->db->fail_insert = true;
+        $this->assertNull(OIDC_Reset_Guard::begin_write(null, $failed));
+        $this->assertTrue($failed, 'Failed INSERT flags failure');
+
+        $this->db->fail_insert = false;
+        $this->db->zero_insert = true;
+        $this->assertNull(OIDC_Reset_Guard::begin_write(null, $failed));
+        $this->assertTrue($failed, 'Non-1 INSERT flags failure');
+        $this->db->zero_insert = false;
+
+        // Post-insert generation read failure: cleans up and flags failure.
+        $this->db->fail_generation = true;
+        $this->assertNull(OIDC_Reset_Guard::begin_write(null, $failed));
+        $this->assertTrue($failed);
+        $this->assertSame([], $this->db->writerRows());
+        $this->db->fail_generation = false;
+
+        // Post-insert active claim and generation mismatch: clean up without failure.
+        $this->db->before_generation_read = static function (ResetGuardFakeWpdb $db): void {
+            $db->rows['oidc_reset_generation'] = 'reset:' . (time() + 600) . ':other:nonce';
+        };
+        $failed = true;
+        $this->assertNull(OIDC_Reset_Guard::begin_write('0', $failed));
+        $this->assertFalse($failed, 'Active claim after insert is busy, not failure');
+        $this->assertSame([], $this->db->writerRows());
+
+        $this->db->rows['oidc_reset_generation'] = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+        $this->assertNull(OIDC_Reset_Guard::begin_write('0', $failed));
+        $this->assertFalse($failed, 'Generation mismatch is not failure');
+        $this->assertSame([], $this->db->writerRows());
+
+        // Missing or incompatible database flags failure before insert.
+        $GLOBALS['wpdb'] = new stdClass();
+        $this->assertNull(OIDC_Reset_Guard::begin_write(null, $failed));
+        $this->assertTrue($failed);
+        $GLOBALS['wpdb'] = null;
+        $this->assertNull(OIDC_Reset_Guard::begin_write(null, $failed));
+        $this->assertTrue($failed);
+        $GLOBALS['wpdb'] = $this->db;
+
+        // Successful registration clears a pre-set failure flag.
+        $owner = OIDC_Reset_Guard::begin_write('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', $failed);
+        $this->assertIsString($owner);
+        $this->assertFalse($failed);
+        OIDC_Reset_Guard::end_write($owner);
+    }
+
+    public function test_renew_write_failed_flag_distinguishes_query_error_from_zero_rows(): void
+    {
+        $owner = OIDC_Reset_Guard::begin_write('0');
+        $this->assertIsString($owner);
+        $key = 'oidc_reset_writer_' . $owner;
+
+        $failed = true;
+        $this->assertTrue(OIDC_Reset_Guard::renew_write($owner, $failed));
+        $this->assertFalse($failed, 'Successful renewal clears failure flag');
+
+        $this->db->fail_update = true;
+        $this->assertFalse(OIDC_Reset_Guard::renew_write($owner, $failed));
+        $this->assertTrue($failed, 'Failed renewal query flags failure');
+        $this->db->fail_update = false;
+
+        $this->db->rows[$key] = (string) time();
+        $this->assertFalse(OIDC_Reset_Guard::renew_write($owner, $failed));
+        $this->assertFalse($failed, 'Expired writer matching zero rows is normal, not DB failure');
+
+        $GLOBALS['wpdb'] = new stdClass();
+        $this->assertFalse(OIDC_Reset_Guard::renew_write($owner, $failed));
+        $this->assertTrue($failed);
+        $GLOBALS['wpdb'] = null;
+        $this->assertFalse(OIDC_Reset_Guard::renew_write($owner, $failed));
+        $this->assertTrue($failed);
+    }
 }

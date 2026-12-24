@@ -78,11 +78,15 @@ class OIDC_Backchannel_Logout {
 	 * Each sid is stored as its own meta row (appended, not overwritten) so
 	 * concurrent IdP sessions - e.g. two browsers - all remain correlated.
 	 *
-	 * @param int                  $user_id The WordPress user ID.
-	 * @param array<string, mixed> $claims  Validated ID token claims.
+	 * @param int                  $user_id  The WordPress user ID.
+	 * @param array<string, mixed> $claims   Validated ID token claims.
+	 * @param array<int, int>|null $new_mids Optional output list of meta IDs newly
+	 *                                       inserted for the SID row and index row.
 	 * @return void
 	 */
-	public static function store_session_id( int $user_id, array $claims ): void {
+	public static function store_session_id( int $user_id, array $claims, ?array &$new_mids = null ): void {
+		$new_mids = array();
+
 		if ( empty( $claims['sid'] ) || ! is_string( $claims['sid'] ) ) {
 			return;
 		}
@@ -94,7 +98,10 @@ class OIDC_Backchannel_Logout {
 		// Same IdP session re-authenticating: already tracked. Re-assert the
 		// indexed row (idempotent) in case this row predates the lookup index.
 		if ( in_array( $sid_hash, $existing, true ) ) {
-			OIDC_User_Index::index_sid( $user_id, $sid_hash );
+			$index_mid = OIDC_User_Index::index_sid( $user_id, $sid_hash );
+			if ( is_int( $index_mid ) ) {
+				$new_mids[] = $index_mid;
+			}
 			return;
 		}
 
@@ -112,8 +119,15 @@ class OIDC_Backchannel_Logout {
 			}
 		}
 
-		add_user_meta( $user_id, self::SID_HASH_META_KEY, $sid_hash );
-		OIDC_User_Index::index_sid( $user_id, $sid_hash );
+		$sid_mid = add_user_meta( $user_id, self::SID_HASH_META_KEY, $sid_hash );
+		if ( is_int( $sid_mid ) ) {
+			$new_mids[] = $sid_mid;
+		}
+
+		$index_mid = OIDC_User_Index::index_sid( $user_id, $sid_hash );
+		if ( is_int( $index_mid ) ) {
+			$new_mids[] = $index_mid;
+		}
 	}
 
 	/**
@@ -127,33 +141,63 @@ class OIDC_Backchannel_Logout {
 	 * @return true|WP_Error True if processed, WP_Error (invalid token) otherwise.
 	 */
 	public function handle_logout_token( string $logout_token ): bool|WP_Error {
-		// Capture the idle generation BEFORE validation: validation can stall on
-		// a JWKS fetch, and a reset completing meanwhile must prevent this logout
-		// from cleaning up sessions and tokens established after the reset.
-		$generation = OIDC_Reset_Guard::generation();
+		$unavailable       = static fn(): WP_Error => new WP_Error(
+			'oidc_reset_unavailable',
+			__( 'Back-channel logout is temporarily unavailable. Please try again later.', 'secure-oidc-login' ),
+			array( 'status' => 503 )
+		);
+		$log_guard_failure = static function (): void {
+			error_log( '[Secure OIDC Login] Back-channel logout unavailable: reset guard database operation failed.' );
+		};
 
-		// Always validate, even while a reset is active, so invalid tokens still
-		// return their WP_Error rather than being masked by a success response.
-		$claims = $this->client->validate_logout_token( $logout_token );
-		if ( is_wp_error( $claims ) ) {
-			error_log( '[Secure OIDC Login] Back-channel logout token rejected: ' . $claims->get_error_message() );
-			return $claims;
+		// Acquire the generation and writer BEFORE validation: validating first
+		// would consume the single-use JTI on a database error and prevent the IdP
+		// from retrying the same logout token once the database recovers.
+		$failed     = false;
+		$generation = OIDC_Reset_Guard::generation( $failed );
+		if ( $failed ) {
+			$log_guard_failure();
+			return $unavailable();
 		}
 
-		// A reset is active (or its state could not be read): the reset owns
-		// cleanup, so a valid token succeeds without acting.
-		if ( null === $generation ) {
-			return true;
+		$writer = null;
+		if ( null !== $generation ) {
+			$writer = OIDC_Reset_Guard::begin_write( $generation, $failed );
+			if ( $failed ) {
+				$log_guard_failure();
+				return $unavailable();
+			}
 		}
 
-		// Register as a writer for the captured generation before resolving the
-		// user, so a reset cannot interleave with lookups and session destruction.
-		$writer = OIDC_Reset_Guard::begin_write( $generation );
+		// Confirmed busy or stale (no writer acquired): still validate so invalid
+		// tokens return their WP_Error, then leave cleanup to the active reset.
 		if ( null === $writer ) {
+			$claims = $this->client->validate_logout_token( $logout_token );
+			if ( is_wp_error( $claims ) ) {
+				error_log( '[Secure OIDC Login] Back-channel logout token rejected: ' . $claims->get_error_message() );
+				return $claims;
+			}
 			return true;
 		}
 
 		try {
+			$claims = $this->client->validate_logout_token( $logout_token );
+			if ( is_wp_error( $claims ) ) {
+				error_log( '[Secure OIDC Login] Back-channel logout token rejected: ' . $claims->get_error_message() );
+				return $claims;
+			}
+
+			// Validation may have stalled across a reset or writer expiry; confirm
+			// this writer slot is still live before touching identity lookups.
+			$renew_failed = false;
+			if ( ! OIDC_Reset_Guard::renew_write( $writer, $renew_failed ) ) {
+				if ( $renew_failed ) {
+					$log_guard_failure();
+					return $unavailable();
+				}
+				return true;
+			}
+
 			$sub_user = ! empty( $claims['sub'] ) ? OIDC_User_Index::find_user_by_subject( (string) $claims['sub'], (string) ( $claims['iss'] ?? '' ) ) : null;
 			$sid_user = ! empty( $claims['sid'] ) ? $this->get_user_by_sid( (string) $claims['sid'] ) : null;
 
@@ -175,7 +219,13 @@ class OIDC_Backchannel_Logout {
 				return true;
 			}
 
-			if ( ! $this->terminate_user_sessions( $user->ID, $writer ) ) {
+			$terminate_failed = false;
+			$completed        = $this->terminate_user_sessions( $user->ID, $writer, $terminate_failed );
+			if ( $terminate_failed ) {
+				$log_guard_failure();
+				return $unavailable();
+			}
+			if ( ! $completed ) {
 				// Writer ownership was lost (e.g. reset completed): return success
 				// without logging a termination that did not complete.
 				return true;
@@ -205,19 +255,25 @@ class OIDC_Backchannel_Logout {
 	 * Renews the reset-guard writer slot before each destructive step so a
 	 * stalled logout cannot resume writing after losing its slot to a reset.
 	 *
-	 * @param int    $user_id The WordPress user ID.
-	 * @param string $writer  Reset-guard writer handle acquired by the caller.
-	 * @return bool True if all cleanup completed, false if writer ownership was lost.
+	 * @param int         $user_id The WordPress user ID.
+	 * @param string      $writer  Reset-guard writer handle acquired by the caller.
+	 * @param bool|null   $failed  Set to true on a renewal database failure, false otherwise.
+	 * @return bool True if all cleanup completed, false if writer ownership was lost or a DB failure occurred.
 	 */
-	private function terminate_user_sessions( int $user_id, string $writer ): bool {
+	private function terminate_user_sessions( int $user_id, string $writer, ?bool &$failed = null ): bool {
+		$failed   = false;
 		$sessions = WP_Session_Tokens::get_instance( $user_id );
 
-		if ( ! OIDC_Reset_Guard::renew_write( $writer ) ) {
+		$renew_failed = false;
+		if ( ! OIDC_Reset_Guard::renew_write( $writer, $renew_failed ) ) {
+			$failed = $renew_failed;
 			return false;
 		}
 		$sessions->destroy_all();
 
-		if ( ! OIDC_Reset_Guard::renew_write( $writer ) ) {
+		$renew_failed = false;
+		if ( ! OIDC_Reset_Guard::renew_write( $writer, $renew_failed ) ) {
+			$failed = $renew_failed;
 			return false;
 		}
 		$this->token_manager->clear_tokens( $user_id );
@@ -226,7 +282,9 @@ class OIDC_Backchannel_Logout {
 		// indexed counterparts can be removed as well.
 		$tracked = get_user_meta( $user_id, self::SID_HASH_META_KEY, false );
 
-		if ( ! OIDC_Reset_Guard::renew_write( $writer ) ) {
+		$renew_failed = false;
+		if ( ! OIDC_Reset_Guard::renew_write( $writer, $renew_failed ) ) {
+			$failed = $renew_failed;
 			return false;
 		}
 		delete_user_meta( $user_id, self::SID_HASH_META_KEY );
@@ -234,7 +292,9 @@ class OIDC_Backchannel_Logout {
 		if ( is_array( $tracked ) ) {
 			foreach ( $tracked as $sid_hash ) {
 				if ( is_string( $sid_hash ) && '' !== $sid_hash ) {
-					if ( ! OIDC_Reset_Guard::renew_write( $writer ) ) {
+					$renew_failed = false;
+					if ( ! OIDC_Reset_Guard::renew_write( $writer, $renew_failed ) ) {
+						$failed = $renew_failed;
 						return false;
 					}
 					OIDC_User_Index::unindex_sid( $user_id, $sid_hash );

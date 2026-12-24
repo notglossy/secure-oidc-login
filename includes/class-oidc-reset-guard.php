@@ -69,24 +69,30 @@ class OIDC_Reset_Guard {
 	/**
 	 * Read the current idle generation without touching the options cache.
 	 *
+	 * @param bool|null $failed Optional output: true on DB/unreadable failure, false on busy or success.
 	 * @return string|null '0' when no reset has completed, idle generation hex,
 	 *                     or null when a reset is active or the DB read fails.
 	 */
-	public static function generation(): ?string {
+	public static function generation( ?bool &$failed = null ): ?string {
+		$failed = false;
 		if ( ! self::has_database() ) {
+			$failed = true;
 			return null;
 		}
-		return self::read_generation();
+		return self::read_generation( $failed );
 	}
 
 	/**
 	 * Register a writer row and verify the generation is still idle and expected.
 	 *
 	 * @param string|null $expected_generation Generation captured earlier, or null for any idle generation.
+	 * @param bool|null   $failed              Optional output: true on DB failure, false on busy/mismatch or success.
 	 * @return string|null Unique writer handle, or null when busy, stale or failed.
 	 */
-	public static function begin_write( ?string $expected_generation = null ): ?string {
+	public static function begin_write( ?string $expected_generation = null, ?bool &$failed = null ): ?string {
+		$failed = false;
 		if ( ! self::has_database() ) {
+			$failed = true;
 			return null;
 		}
 		global $wpdb;
@@ -106,10 +112,11 @@ class OIDC_Reset_Guard {
 		);
 		if ( 1 !== $inserted ) {
 			// Never delete a row this call did not insert.
+			$failed = true;
 			return null;
 		}
 
-		$generation = self::read_generation();
+		$generation = self::read_generation( $failed );
 		if ( null === $generation || ( null !== $expected_generation && $expected_generation !== $generation ) ) {
 			self::delete_writer( $key );
 			return null;
@@ -123,18 +130,21 @@ class OIDC_Reset_Guard {
 	 * a reset may have completed while a hook or provider call was running.
 	 *
 	 * @phpstan-impure
-	 * @param string $owner Unique handle returned by begin_write().
+	 * @param string    $owner  Unique handle returned by begin_write().
+	 * @param bool|null $failed Optional output: true on DB failure, false when slot expired/lost or renewed.
 	 * @return bool Whether the caller still owns a live slot.
 	 */
-	public static function renew_write( string $owner ): bool {
+	public static function renew_write( string $owner, ?bool &$failed = null ): bool {
+		$failed = false;
 		global $wpdb;
 		if ( ! self::has_database() ) {
+			$failed = true;
 			return false;
 		}
 
 		// Advance even within the same second so affected rows proves ownership.
-		$now = time();
-		return 1 === $wpdb->query(
+		$now     = time();
+		$updated = $wpdb->query(
 			$wpdb->prepare(
 				"UPDATE {$wpdb->options} SET option_value = GREATEST(CAST(option_value AS UNSIGNED) + 1, %d) WHERE option_name = %s AND CAST(option_value AS UNSIGNED) > %d",
 				$now + self::WRITER_TTL,
@@ -142,6 +152,11 @@ class OIDC_Reset_Guard {
 				$now
 			)
 		);
+		if ( false === $updated ) {
+			$failed = true;
+			return false;
+		}
+		return 1 === $updated;
 	}
 
 	/**
@@ -316,9 +331,11 @@ class OIDC_Reset_Guard {
 	 * deterministic idle hex derived from that claim so crashed resets do not
 	 * permanently lock out SSO and all readers agree on the recovered value.
 	 *
+	 * @param bool|null $failed Optional output: true when the stored value is unreadable, false otherwise.
 	 * @return string|null Idle generation or '0'; null on active claim or DB failure.
 	 */
-	private static function read_generation(): ?string {
+	private static function read_generation( ?bool &$failed = null ): ?string {
+		$failed = false;
 		global $wpdb;
 		$value = $wpdb->get_var(
 			$wpdb->prepare(
@@ -327,6 +344,7 @@ class OIDC_Reset_Guard {
 			)
 		);
 		if ( ! is_string( $value ) || '' === $value ) {
+			$failed = true;
 			return null;
 		}
 		if ( str_starts_with( $value, self::CLAIM_PREFIX ) ) {
