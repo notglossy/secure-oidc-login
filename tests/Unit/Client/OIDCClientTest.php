@@ -3919,6 +3919,102 @@ class OIDCClientTest extends OIDCTestCase
     }
 
     /**
+     * @dataProvider interruptedLogouts
+     * @covers OIDC_Client
+     * @covers OIDC_Reset_Guard::resume_logout
+     */
+    public function testPendingLogoutCanResumeButCompletedTokenCannotReplay(int $failAt): void
+    {
+        $previous = $GLOBALS['wpdb'] ?? null;
+        $rows = [];
+        $this->stubJtiOptionStorage($rows);
+        $db = new class extends \wpdb {
+            public array $rows = [];
+            public int $renewals = 0;
+            public int $failAt = 0;
+            public bool $readFailure = false;
+            public bool $insertFailure = false;
+            public function get_var($sql)
+            {
+                $key = $this->last_args[0];
+                if (str_starts_with($key, 'oidc_bcl_jti_')) {
+                    return $this->readFailure ? null : ($this->rows[$key] ?? 'missing');
+                }
+                return parent::get_var($sql);
+            }
+            public function query($sql)
+            {
+                $args = $this->last_args;
+                if (str_starts_with($sql, 'INSERT IGNORE')) {
+                    if ($this->insertFailure && str_starts_with($args[0], 'oidc_bcl_jti_')) {
+                        return false;
+                    }
+                    if (isset($this->rows[$args[0]])) {
+                        return 0;
+                    }
+                    $this->rows[$args[0]] = $args[1];
+                } elseif (str_contains($sql, 'GREATEST')) {
+                    return ++$this->renewals === $this->failAt ? false : 1;
+                } elseif (str_contains($sql, 'LEFT JOIN')) {
+                    [$oldWriter, $now, $next, $key, $old] = $args;
+                    if (($this->rows[$oldWriter] ?? 0) > $now || $this->rows[$key] !== $old) {
+                        return 0;
+                    }
+                    $this->rows[$key] = $next;
+                } elseif (str_contains($sql, 'SUBSTRING_INDEX')) {
+                    [$key, $owner] = $args;
+                    if (!str_ends_with($this->rows[$key], ':' . $owner)) {
+                        return 0;
+                    }
+                    $this->rows[$key] = explode(':', $this->rows[$key])[0];
+                } elseif (str_starts_with($sql, 'DELETE') && !str_contains($sql, 'LIMIT')) {
+                    unset($this->rows[$args[0]]);
+                }
+                return 1;
+            }
+        };
+        $db->rows = &$rows;
+        $db->failAt = $failAt;
+        $GLOBALS['wpdb'] = $db;
+        \WP_Session_Tokens::reset();
+        try {
+            $client = $this->createClientWithStubbedJwt($this->getSampleLogoutTokenClaims());
+            $manager = $this->createMock(\OIDC_Token_Manager::class);
+            $handler = new \OIDC_Backchannel_Logout($client, $manager);
+            Functions\when('get_users')->justReturn([new \WP_User(42, 'alice')]);
+            Functions\when('get_user_meta')->alias(static fn($id, $key) => 'oidc_subject' === $key ? 'user-123-abc' : '');
+            Functions\when('delete_user_meta')->justReturn(true);
+            $token = 'header.payload.signature';
+            foreach (['readFailure', 'insertFailure'] as $fault) {
+                $db->$fault = true;
+                $this->assertSame('oidc_reset_unavailable', $handler->handle_logout_token($token)->get_error_code());
+                $db->$fault = false;
+            }
+            $failed = $handler->handle_logout_token($token);
+            $this->assertSame('oidc_reset_unavailable', $failed->get_error_code());
+            $pending = $rows['oidc_bcl_jti_' . hash('sha256', 'logout-jti-123')];
+            $ownerKey = 'oidc_reset_writer_' . explode(':', $pending)[2];
+            $rows[$ownerKey] = time() + 100;
+            $this->assertSame('oidc_reset_unavailable', $handler->handle_logout_token($token)->get_error_code());
+            unset($rows[$ownerKey]);
+            $this->assertSame('oidc_error', $handler->handle_logout_token('different.signed.token')->get_error_code());
+            $this->assertTrue($handler->handle_logout_token($token));
+            $destroyed = \WP_Session_Tokens::$destroyed_user_ids;
+            $this->assertContains(42, $destroyed);
+            $this->assertSame('oidc_error', $handler->handle_logout_token($token)->get_error_code());
+            $this->assertSame($destroyed, \WP_Session_Tokens::$destroyed_user_ids);
+        } finally {
+            $GLOBALS['wpdb'] = $previous;
+            \WP_Session_Tokens::reset();
+        }
+    }
+
+    public static function interruptedLogouts(): array
+    {
+        return [[1], [2], [3], [4]];
+    }
+
+    /**
      * Test validate_logout_token accepts a fully valid logout token.
      */
     public function testValidateLogoutTokenAcceptsValidToken(): void

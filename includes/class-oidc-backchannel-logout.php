@@ -98,6 +98,9 @@ class OIDC_Backchannel_Logout {
 		// Same IdP session re-authenticating: already tracked. Re-assert the
 		// indexed row (idempotent) in case this row predates the lookup index.
 		if ( in_array( $sid_hash, $existing, true ) ) {
+			if ( 'committed' === get_user_meta( $user_id, OIDC_User_Index::sid_index_key( $sid_hash ), true ) ) {
+				return;
+			}
 			$index_mid = OIDC_User_Index::index_sid( $user_id, $sid_hash );
 			if ( is_int( $index_mid ) ) {
 				$new_mids[] = $index_mid;
@@ -138,7 +141,7 @@ class OIDC_Backchannel_Logout {
 	 * the response is 200 on success and 400 for an invalid request.
 	 *
 	 * @param string $logout_token The raw logout token from the request body.
-	 * @return true|WP_Error True if processed, WP_Error (invalid token) otherwise.
+	 * @return true|WP_Error True if processed, error if invalid or temporarily unavailable.
 	 */
 	public function handle_logout_token( string $logout_token ): bool|WP_Error {
 		$unavailable       = static fn(): WP_Error => new WP_Error(
@@ -169,19 +172,13 @@ class OIDC_Backchannel_Logout {
 			}
 		}
 
-		// Confirmed busy or stale (no writer acquired): still validate so invalid
-		// tokens return their WP_Error, then leave cleanup to the active reset.
+		// A busy reset can still abort. Do not consume the JTI until cleanup can run.
 		if ( null === $writer ) {
-			$claims = $this->client->validate_logout_token( $logout_token );
-			if ( is_wp_error( $claims ) ) {
-				error_log( '[Secure OIDC Login] Back-channel logout token rejected: ' . $claims->get_error_message() );
-				return $claims;
-			}
-			return true;
+			return $unavailable();
 		}
 
 		try {
-			$claims = $this->client->validate_logout_token( $logout_token );
+			$claims = $this->client->validate_logout_token( $logout_token, $writer );
 			if ( is_wp_error( $claims ) ) {
 				error_log( '[Secure OIDC Login] Back-channel logout token rejected: ' . $claims->get_error_message() );
 				return $claims;
@@ -193,9 +190,8 @@ class OIDC_Backchannel_Logout {
 			if ( ! OIDC_Reset_Guard::renew_write( $writer, $renew_failed ) ) {
 				if ( $renew_failed ) {
 					$log_guard_failure();
-					return $unavailable();
 				}
-				return true;
+				return $unavailable();
 			}
 
 			$sub_user = ! empty( $claims['sub'] ) ? OIDC_User_Index::find_user_by_subject( (string) $claims['sub'], (string) ( $claims['iss'] ?? '' ) ) : null;
@@ -216,19 +212,16 @@ class OIDC_Backchannel_Logout {
 			// subjects have accounts here (Section 2.8 allows 200 when there is
 			// nothing to log out).
 			if ( null === $user ) {
-				return true;
+				return OIDC_Client::complete_logout_token( $claims['jti'], $writer ) ? true : $unavailable();
 			}
 
 			$terminate_failed = false;
 			$completed        = $this->terminate_user_sessions( $user->ID, $writer, $terminate_failed );
 			if ( $terminate_failed ) {
 				$log_guard_failure();
-				return $unavailable();
 			}
-			if ( ! $completed ) {
-				// Writer ownership was lost (e.g. reset completed): return success
-				// without logging a termination that did not complete.
-				return true;
+			if ( ! $completed || ! OIDC_Client::complete_logout_token( $claims['jti'], $writer ) ) {
+				return $unavailable();
 			}
 
 			error_log(

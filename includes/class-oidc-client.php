@@ -604,9 +604,10 @@ class OIDC_Client {
 	 * jti (replay cache).
 	 *
 	 * @param string $logout_token The JWT logout token from the IdP.
+	 * @param string|null $writer Reset writer reserving this JTI until cleanup completes.
 	 * @return array<string, mixed>|WP_Error Verified claims array or error.
 	 */
-	public function validate_logout_token( string $logout_token ): array|WP_Error {
+	public function validate_logout_token( string $logout_token, ?string $writer = null ): array|WP_Error {
 		// Signature, exp, nbf, and iat are verified here (Section 2.6 step 4).
 		$claims = $this->decode_and_verify_jwt( $logout_token );
 		if ( is_wp_error( $claims ) ) {
@@ -674,6 +675,10 @@ class OIDC_Client {
 		//    requests without a persistent cache still select a single winner.
 		$jti_ttl    = min( max( (int) $claims['exp'] - time() + self::get_jwt_leeway(), 600 ), DAY_IN_SECONDS );
 		$expires_at = (string) ( time() + $jti_ttl );
+		// Only the identical, fully revalidated JWT can resume unfinished cleanup.
+		if ( null !== $writer ) {
+			$expires_at .= ':' . hash( 'sha256', $logout_token ) . ':' . $writer;
+		}
 
 		// Populate the persistent-cache fast-path when available, but do not fail
 		// closed on a flaky cache. wp_cache_add can return false for reasons other
@@ -686,7 +691,22 @@ class OIDC_Client {
 		$has_wpdb = is_object( $wpdb ) && isset( $wpdb->options ) && is_string( $wpdb->options ) && '' !== $wpdb->options
 			&& method_exists( $wpdb, 'query' ) && method_exists( $wpdb, 'prepare' ) && method_exists( $wpdb, 'esc_like' );
 
-		$durable_until  = get_option( $jti_key, false );
+		// Writer reservations bypass get_option(): a direct INSERT can leave a
+		// negative entry in WordPress's persistent notoptions cache.
+		if ( null !== $writer ) {
+			$durable_until = $wpdb->get_var(
+				$wpdb->prepare(
+					"SELECT COALESCE((SELECT option_value FROM {$wpdb->options} WHERE option_name = %s FOR UPDATE), 'missing')",
+					$jti_key
+				)
+			);
+			if ( ! is_string( $durable_until ) ) {
+				return new WP_Error( 'oidc_reset_unavailable', __( 'Unable to read logout status.', 'secure-oidc-login' ) );
+			}
+			$durable_until = 'missing' === $durable_until ? false : $durable_until;
+		} else {
+			$durable_until = get_option( $jti_key, false );
+		}
 		$durable_replay = false;
 		if ( false !== $durable_until ) {
 			if ( (int) $durable_until > time() ) {
@@ -706,7 +726,19 @@ class OIDC_Client {
 				$durable_until = false;
 			}
 		}
-		if ( $durable_replay ) {
+		if ( $durable_replay && null !== $writer && str_contains( (string) $durable_until, ':' ) ) {
+			$parts = explode( ':', (string) $durable_until );
+			if ( 3 !== count( $parts ) || ! hash_equals( $parts[1], hash( 'sha256', $logout_token ) ) ) {
+				return new WP_Error( 'oidc_error', __( 'Logout token has already been used.', 'secure-oidc-login' ) );
+			}
+			// Compare the exact pending record and exclude a live owner atomically.
+			$taken = OIDC_Reset_Guard::resume_logout( $jti_key, (string) $durable_until, $parts[2], $expires_at );
+			wp_cache_delete( $jti_key, 'options' );
+			if ( ! $taken ) {
+				return new WP_Error( 'oidc_reset_unavailable', __( 'Logout is already in progress.', 'secure-oidc-login' ) );
+			}
+			$replay = false;
+		} elseif ( $durable_replay ) {
 			$replay = true;
 		} else {
 			// No fresh durable entry: let the durable layer arbitrate even
@@ -730,6 +762,9 @@ class OIDC_Client {
 				} elseif ( 0 === $inserted ) {
 					$replay = true;
 				} else {
+					if ( null !== $writer ) {
+						return new WP_Error( 'oidc_reset_unavailable', __( 'Unable to reserve logout.', 'secure-oidc-login' ) );
+					}
 					$last_error = '';
 					if ( isset( $wpdb->last_error ) && is_string( $wpdb->last_error ) ) {
 						$last_error = $wpdb->last_error;
@@ -764,6 +799,27 @@ class OIDC_Client {
 	}
 
 	/**
+	 * Seal a processed JTI, retaining its original expiry for replay protection.
+	 *
+	 * @param string $jti    Verified token identifier.
+	 * @param string $writer Owner of the pending logout.
+	 * @return bool Whether this owner completed the reservation.
+	 */
+	public static function complete_logout_token( string $jti, string $writer ): bool {
+		global $wpdb;
+		$key     = 'oidc_bcl_jti_' . hash( 'sha256', $jti );
+		$updated = $wpdb->query(
+			$wpdb->prepare(
+				"UPDATE {$wpdb->options} SET option_value = SUBSTRING_INDEX(option_value, ':', 1) WHERE option_name = %s AND SUBSTRING_INDEX(option_value, ':', -1) = %s",
+				$key,
+				$writer
+			)
+		);
+		wp_cache_delete( $key, 'options' );
+		return 1 === $updated;
+	}
+
+	/**
 	 * Opportunistically delete expired jti replay-cache entries.
 	 *
 	 * Options have no native TTL, so expired entries would accumulate forever.
@@ -793,7 +849,7 @@ class OIDC_Client {
 		$prepared = $wpdb->prepare(
 			"DELETE FROM {$wpdb->options}
 				 WHERE option_name LIKE %s
-				   AND option_value REGEXP '^[0-9]+$'
+				   AND option_value REGEXP '^[0-9]+(:[0-9a-f]{64}:[0-9a-f]{32})?$'
 				   AND CAST( option_value AS UNSIGNED ) < %d
 				 LIMIT 100",
 			$wpdb->esc_like( 'oidc_bcl_jti_' ) . '%',

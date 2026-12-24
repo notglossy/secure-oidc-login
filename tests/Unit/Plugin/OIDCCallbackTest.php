@@ -65,6 +65,10 @@ class OIDCCallbackTest extends OIDCTestCase
                 unset($this->transients[$key]);
                 return true;
             },
+            'wp_cache_delete' => true,
+            'update_user_meta' => true,
+            'get_user_meta' => '',
+            'get_metadata_by_mid' => static fn() => (object) ['user_id' => 42, 'meta_key' => 'oidc_subject', 'meta_value' => 'alice'],
             'wp_login_url' => 'https://example.com/wp-login.php',
             'add_query_arg' => static fn($key, $value, $url) => "$url?$key=$value",
             'wp_redirect' => static fn($url) => throw new RuntimeException($url),
@@ -308,16 +312,12 @@ class OIDCCallbackTest extends OIDCTestCase
                 return $remember;
             });
 
-        Functions\expect('delete_metadata_by_mid')->once()->with('user', 777)
-            ->andReturnUsing(function ($type, $mid) {
-                $this->assertFalse($this->guardDb->writerReleased, 'Subject rollback must run before end_write().');
-                return true;
-            });
         Functions\expect('delete_user_meta')->never();
         Functions\expect('delete_metadata')->never();
         Functions\expect('wp_set_auth_cookie')->never();
 
         $this->assertRedirectError('session_expired');
+        $this->assertSame([[777, false]], $this->guardDb->removed);
         $this->assertTrue($this->guardDb->writerReleased);
     }
 
@@ -394,14 +394,10 @@ class OIDCCallbackTest extends OIDCTestCase
             $rolledBack[$key] = $value;
             return true;
         });
-        Functions\expect('delete_metadata_by_mid')->once()->with('user', 888)
-            ->andReturnUsing(function () {
-                $this->assertFalse($this->guardDb->writerReleased, 'Subject rollback must run before end_write().');
-                return true;
-            });
         Functions\expect('wp_set_auth_cookie')->never();
 
         $this->assertRedirectError('session_expired');
+        $this->assertSame([[888, false]], $this->guardDb->removed);
         $this->assertTrue($this->guardDb->writerReleased);
     }
 
@@ -422,15 +418,11 @@ class OIDCCallbackTest extends OIDCTestCase
         $manager->expects($this->never())->method('store_tokens');
         $this->setPluginProperty('token_manager', $manager);
 
-        Functions\expect('delete_metadata_by_mid')->once()->with('user', 999)
-            ->andReturnUsing(function () {
-                $this->assertFalse($this->guardDb->writerReleased, 'Subject rollback must run before end_write().');
-                return true;
-            });
         Functions\expect('delete_user_meta')->never();
         Functions\expect('wp_set_auth_cookie')->never();
 
         $this->assertRedirectError('session_expired');
+        $this->assertSame([[999, false]], $this->guardDb->removed);
         $this->assertTrue($this->guardDb->writerReleased);
         $this->assertSame([], $this->guardDb->liveWriters);
     }
@@ -580,6 +572,8 @@ class OIDCCallbackTest extends OIDCTestCase
 class CallbackResetGuardWpdb
 {
     public string $options = 'wp_options';
+    public string $usermeta = 'wp_usermeta';
+    public array $removed = [];
     public ?string $generation = '0';
     public bool $failWriterInsert = false;
     public bool $writerReleased = false;
@@ -602,6 +596,10 @@ class CallbackResetGuardWpdb
 
     public function query(string $query): int|false
     {
+        if (str_starts_with($query, 'DELETE provisional')) {
+            $this->removed[] = [$this->args[1], $this->writerReleased];
+            return 1;
+        }
         if (str_starts_with($query, 'UPDATE')) {
             return isset($this->liveWriters[$this->args[1]]) ? 1 : 0;
         }

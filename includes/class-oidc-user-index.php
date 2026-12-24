@@ -37,7 +37,7 @@ class OIDC_User_Index {
 	 *
 	 * Full key: prefix + sha256(subject). Hashing keeps arbitrary-length
 	 * subjects within the 255-char meta_key column and avoids storing raw
-	 * identifiers in the key. The value carries no information ('1').
+	 * identifiers in the key. A committed index protects adopted login rows.
 	 *
 	 * @var string
 	 */
@@ -289,13 +289,23 @@ class OIDC_User_Index {
 	 * @return array<int, int>|false User IDs, or false if the query failed.
 	 */
 	public static function get_linked_user_ids(): array|false {
+		return self::user_ids_with_meta( self::LEGACY_SUBJECT_META_KEY );
+	}
+
+	/**
+	 * Snapshot users whose cached metadata must be invalidated after a bulk delete.
+	 *
+	 * @param string $meta_key Metadata key.
+	 * @return int[]|false User IDs or false on an incomplete read.
+	 */
+	private static function user_ids_with_meta( string $meta_key ): array|false {
 		global $wpdb;
 
 		for ( $attempt = 0; $attempt < 2; $attempt++ ) {
 			$ids = $wpdb->get_col(
 				$wpdb->prepare(
 					"SELECT DISTINCT user_id FROM {$wpdb->usermeta} WHERE meta_key = %s",
-					self::LEGACY_SUBJECT_META_KEY
+					$meta_key
 				)
 			);
 
@@ -309,7 +319,7 @@ class OIDC_User_Index {
 				return '' === $error ? array_map( 'intval', $ids ) : false;
 			}
 
-			$count = self::count_users_with_meta( self::LEGACY_SUBJECT_META_KEY );
+			$count = self::count_users_with_meta( $meta_key );
 			if ( false === $count ) {
 				return false;
 			}
@@ -334,11 +344,22 @@ class OIDC_User_Index {
 	public static function delete_for_all_users( string $meta_key ): bool {
 		global $wpdb;
 
-		// delete_metadata() also returns false when there is nothing to delete.
-		delete_metadata( 'user', 0, $meta_key, '', true );
+		$ids = self::user_ids_with_meta( $meta_key );
+		if ( false === $ids ) {
+			return false;
+		}
 
-		$error = $wpdb->last_error ?? null;
-		if ( is_string( $error ) ) {
+		// Core skips invalidation on a false-negative DELETE. Save the SQL error
+		// before a cache backend can make another query and overwrite it.
+		try {
+			delete_metadata( 'user', 0, $meta_key, '', true );
+			$error = $wpdb->last_error ?? null;
+		} finally {
+			if ( $ids ) {
+				wp_cache_delete_multiple( $ids, 'user_meta' );
+			}
+		}
+		if ( is_string( $error ) && ( '' !== $error || self::LEGACY_SUBJECT_META_KEY !== $meta_key ) ) {
 			return '' === $error;
 		}
 
@@ -368,9 +389,7 @@ class OIDC_User_Index {
 		// any issuer.
 		// A drop-in may return false after deleting the rows, or true while rows
 		// remain, so verify the post-delete count rather than the return value.
-		delete_metadata( 'user', 0, self::LEGACY_SUBJECT_META_KEY, '', true );
-
-		return 0 === self::count_linked_users() ? $count : false;
+		return self::delete_for_all_users( self::LEGACY_SUBJECT_META_KEY ) ? $count : false;
 	}
 
 	/**
@@ -419,6 +438,52 @@ class OIDC_User_Index {
 		update_user_meta( $users[0]->ID, self::sid_index_key( $sid_hash ), '1' );
 
 		return $users[0];
+	}
+
+	/**
+	 * Mark the identities a successful login now depends on, including rows
+	 * provisionally inserted by another login that has not returned yet.
+	 *
+	 * @param int                  $user_id WordPress account.
+	 * @param array<string, mixed> $claims  Verified ID token claims.
+	 */
+	public static function commit_login( int $user_id, array $claims ): void {
+		if ( isset( $claims['sub'] ) ) {
+			update_user_meta( $user_id, self::subject_index_key( (string) $claims['sub'] ), 'committed' );
+		}
+		if ( ! empty( $claims['sid'] ) && is_string( $claims['sid'] ) ) {
+			update_user_meta( $user_id, self::sid_index_key( hash( 'sha256', $claims['sid'] ) ), 'committed' );
+		}
+	}
+
+	/**
+	 * Remove an inserted row only if no completed login adopted that identity.
+	 * The index check and deletion must be atomic, even after lease expiry.
+	 *
+	 * @param int $mid Inserted user metadata ID.
+	 */
+	public static function rollback_login_row( int $mid ): void {
+		global $wpdb;
+		$row = get_metadata_by_mid( 'user', $mid );
+		if ( ! $row ) {
+			return;
+		}
+		$index = match ( $row->meta_key ) {
+			self::LEGACY_SUBJECT_META_KEY => self::subject_index_key( $row->meta_value ),
+			OIDC_Backchannel_Logout::SID_HASH_META_KEY => self::sid_index_key( $row->meta_value ),
+			default => $row->meta_key, // The inserted SID index itself.
+		};
+		$wpdb->query(
+			$wpdb->prepare(
+				"DELETE provisional FROM {$wpdb->usermeta} provisional
+				LEFT JOIN {$wpdb->usermeta} adopted ON adopted.user_id = provisional.user_id
+				AND adopted.meta_key = %s AND adopted.meta_value = 'committed'
+				WHERE provisional.umeta_id = %d AND adopted.umeta_id IS NULL",
+				$index,
+				$mid
+			)
+		);
+		wp_cache_delete( (int) $row->user_id, 'user_meta' );
 	}
 
 	/**

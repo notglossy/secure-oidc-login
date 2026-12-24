@@ -1038,7 +1038,7 @@ class Secure_OIDC_Login {
 			// Undo only a subject row newly inserted by this attempt; keep prior links,
 			// issuer metadata and accounts intact. Runs before end_write() releases the slot.
 			if ( 'session_expired' === $login_error && null !== $new_subject_mid ) {
-				delete_metadata_by_mid( 'user', $new_subject_mid );
+				OIDC_User_Index::rollback_login_row( $new_subject_mid );
 			}
 		} finally {
 			OIDC_Reset_Guard::end_write( $writer );
@@ -1115,22 +1115,21 @@ class Secure_OIDC_Login {
 				return 'token_storage_failed';
 			}
 
-			// Check the writer immediately after storage, before dropping any stale
-			// refresh token, so an aborted sign-in leaves prior grants intact.
 			if ( ! OIDC_Reset_Guard::renew_write( $writer ) ) {
 				$this->rollback_login_metadata( $user_id, $written, $new_mids );
 				return 'session_expired';
 			}
 
-			// store_tokens() only writes meta keys present in its argument. Once the
-			// new credentials are stored, drop any previous refresh token when this
-			// sign-in has none so later refreshes cannot replay a superseded grant.
+			// Defer retiring the previous grant until the login commits. Never
+			// restore a snapshot: a concurrent reset may have revoked it.
+			$stale = array();
 			if ( empty( $tokens_to_store['refresh_token'] ) ) {
-				delete_user_meta( $user_id, OIDC_Token_Manager::META_REFRESH_TOKEN );
-				delete_user_meta( $user_id, OIDC_Token_Manager::META_REFRESH_TOKEN_HASH );
+				foreach ( array( OIDC_Token_Manager::META_REFRESH_TOKEN, OIDC_Token_Manager::META_REFRESH_TOKEN_HASH ) as $key ) {
+					$stale[ $key ] = get_user_meta( $user_id, $key, true );
+				}
 			}
 
-			if ( ! OIDC_Reset_Guard::renew_write( $writer ) ) {
+			if ( $stale && ! OIDC_Reset_Guard::renew_write( $writer ) ) {
 				$this->rollback_login_metadata( $user_id, $written, $new_mids );
 				return 'session_expired';
 			}
@@ -1172,6 +1171,12 @@ class Secure_OIDC_Login {
 				wp_set_current_user( 0 );
 				return 'session_expired';
 			}
+			OIDC_User_Index::commit_login( $user_id, $id_token_claims );
+			foreach ( $stale as $key => $value ) {
+				if ( ! empty( $value ) ) {
+					delete_user_meta( $user_id, $key, $value );
+				}
+			}
 			return '';
 		} finally {
 			$this->token_refresh->release_session_lock( $user_id, $owner );
@@ -1195,7 +1200,7 @@ class Secure_OIDC_Login {
 			}
 		}
 		foreach ( $new_mids as $mid ) {
-			delete_metadata_by_mid( 'user', $mid );
+			OIDC_User_Index::rollback_login_row( $mid );
 		}
 	}
 

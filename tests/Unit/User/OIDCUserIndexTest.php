@@ -557,7 +557,8 @@ class OIDCUserIndexTest extends OIDCTestCase
     public function testDeleteForAllUsersWithoutLastErrorVerifiesAbsence(bool $deleted, $remaining, bool $expected): void
     {
         $previousDb = $GLOBALS['wpdb'] ?? null;
-        $db = $this->makeDropInDatabase([], [$remaining]);
+        $db = $this->makeDropInDatabase([['7']], ['1', $remaining]);
+        Functions\expect('wp_cache_delete_multiple')->once()->with([7], 'user_meta')->andReturn([7 => true]);
         $GLOBALS['wpdb'] = $db;
         $argsSeen = [];
         Functions\when('delete_metadata')->alias(function (...$args) use (&$argsSeen, $deleted) {
@@ -568,7 +569,7 @@ class OIDCUserIndexTest extends OIDCTestCase
         try {
             $this->assertSame($expected, OIDC_User_Index::delete_for_all_users('oidc_refresh_token'));
             $this->assertSame([['user', 0, 'oidc_refresh_token', '', true]], $argsSeen);
-            $this->assertSame(1, $db->varCalls);
+            $this->assertSame(2, $db->varCalls);
         } finally {
             $GLOBALS['wpdb'] = $previousDb;
         }
@@ -598,7 +599,7 @@ class OIDCUserIndexTest extends OIDCTestCase
     public function testDeleteForAllUsersPreservesNormalWpBehavior(): void
     {
         $previousDb = $GLOBALS['wpdb'] ?? null;
-        $db = $this->makeDropInDatabase([], ['99'], '');
+        $db = $this->makeDropInDatabase([[]], ['99'], '');
         $GLOBALS['wpdb'] = $db;
         Functions\when('delete_metadata')->justReturn(false);
 
@@ -739,6 +740,10 @@ class OIDCUserIndexTest extends OIDCTestCase
     public function testUnlinkAllUsers(?int $linked, bool $deleted, ?int $remaining, int|false $expected): void
     {
         $GLOBALS['wpdb'] = new \wpdb();
+        if ($linked > 0) {
+            $GLOBALS['wpdb']->col = range(1, $linked);
+            Functions\expect('wp_cache_delete_multiple')->once()->with(range(1, $linked), 'user_meta')->andReturn([]);
+        }
         $GLOBALS['wpdb']->var = null === $linked ? null : (string) $linked;
         $keys = [];
         Functions\when('delete_metadata')->alias(function ($type, $id, $key, $value, $all) use (&$keys, $deleted, $remaining) {

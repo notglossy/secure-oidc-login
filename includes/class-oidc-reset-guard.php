@@ -126,6 +126,30 @@ class OIDC_Reset_Guard {
 	}
 
 	/**
+	 * Transfer only a pending logout whose previous writer is no longer live.
+	 *
+	 * @param string $key      Replay option name.
+	 * @param string $pending  Exact previous reservation.
+	 * @param string $previous Previous writer handle.
+	 * @param string $next     Replacement reservation.
+	 * @return bool Whether this request won the retry.
+	 */
+	public static function resume_logout( string $key, string $pending, string $previous, string $next ): bool {
+		global $wpdb;
+		return 1 === $wpdb->query(
+			$wpdb->prepare(
+				"UPDATE {$wpdb->options} jti LEFT JOIN {$wpdb->options} writer ON writer.option_name = %s AND CAST(writer.option_value AS UNSIGNED) > %d
+				SET jti.option_value = %s WHERE jti.option_name = %s AND jti.option_value = %s AND writer.option_name IS NULL",
+				self::WRITER_PREFIX . $previous,
+				time(),
+				$next,
+				$key,
+				$pending
+			)
+		);
+	}
+
+	/**
 	 * Extend only a live writer. Never recreate an expired or swept slot:
 	 * a reset may have completed while a hook or provider call was running.
 	 *

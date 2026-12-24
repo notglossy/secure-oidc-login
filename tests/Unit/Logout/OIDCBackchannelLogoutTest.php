@@ -115,6 +115,9 @@ class LogoutResetFakeWpdb
                 $this->rows[$key] = (string) max((int) $expiry, (int) $this->rows[$key] + 1);
                 return 1;
             }
+            if (str_contains($sql, 'SET option_value = SUBSTRING_INDEX')) {
+                return 1;
+            }
             if (str_contains($sql, 'LEFT(option_value, 6)')) {
                 $current = $this->rows[$args[1]] ?? '';
                 if (!str_starts_with($current, 'reset:')) {
@@ -210,6 +213,7 @@ class OIDCBackchannelLogoutTest extends OIDCTestCase
         $this->previous_wpdb = $GLOBALS['wpdb'] ?? null;
         $this->db = new LogoutResetFakeWpdb();
         $GLOBALS['wpdb'] = $this->db;
+        Functions\when('wp_cache_delete')->justReturn(true);
 
         $this->client = Mockery::mock(OIDC_Client::class);
         $this->token_manager = Mockery::mock(OIDC_Token_Manager::class);
@@ -481,7 +485,7 @@ class OIDCBackchannelLogoutTest extends OIDCTestCase
 
         $this->client
             ->shouldReceive('validate_logout_token')
-            ->with('bad.token.here')
+            ->with('bad.token.here', Mockery::type('string'))
             ->once()
             ->andReturn($error);
 
@@ -691,20 +695,12 @@ class OIDCBackchannelLogoutTest extends OIDCTestCase
         $this->assertSame([], $this->db->writerRows());
     }
 
-    /**
-     * A valid token arriving while a reset holds the claim still validates,
-     * returns 200 (true) without cleanup, and leaves reset ownership intact.
-     */
-    public function testValidTokenDuringBusyResetReturnsTrueAfterValidationWithoutCleanup(): void
+    public function testBusyResetDefersValidationAndPreservesReplayId(): void
     {
         $reset_owner = OIDC_Reset_Guard::begin_reset();
         $this->assertIsString($reset_owner);
 
-        $this->client
-            ->shouldReceive('validate_logout_token')
-            ->with('valid.token.here')
-            ->once()
-            ->andReturn($this->logoutClaims());
+        $this->client->shouldNotReceive('validate_logout_token');
 
         $meta_deleted = false;
         Functions\when('delete_user_meta')->alias(function () use (&$meta_deleted) {
@@ -715,35 +711,13 @@ class OIDCBackchannelLogoutTest extends OIDCTestCase
 
         $result = $this->handler->handle_logout_token('valid.token.here');
 
-        $this->assertTrue($result);
+        $this->assertSame('oidc_reset_unavailable', $result->get_error_code());
         $this->assertSame([], WP_Session_Tokens::$destroyed_user_ids);
         $this->assertFalse($meta_deleted);
         $this->assertSame([], $this->db->writerRows());
         $this->assertTrue(OIDC_Reset_Guard::end_reset($reset_owner));
     }
 
-    /**
-     * Validation errors are preserved even while a reset blocks writers.
-     */
-    public function testInvalidTokenDuringBusyResetStillReturnsWpError(): void
-    {
-        $reset_owner = OIDC_Reset_Guard::begin_reset();
-        $this->assertIsString($reset_owner);
-        $error = new WP_Error('oidc_error', 'Invalid logout token signature.');
-
-        $this->client
-            ->shouldReceive('validate_logout_token')
-            ->once()
-            ->andReturn($error);
-        $this->token_manager->shouldNotReceive('clear_tokens');
-
-        $result = $this->handler->handle_logout_token('forged.token.here');
-
-        $this->assertSame($error, $result);
-        $this->assertSame([], WP_Session_Tokens::$destroyed_user_ids);
-        $this->assertSame([], $this->db->writerRows());
-        $this->assertTrue(OIDC_Reset_Guard::end_reset($reset_owner));
-    }
 
     /**
      * Deterministic delayed logout: the writer is acquired before validation and
@@ -799,7 +773,7 @@ class OIDCBackchannelLogoutTest extends OIDCTestCase
             $result = $this->handler->handle_logout_token('delayed.token.here');
         });
 
-        $this->assertTrue($result);
+        $this->assertSame('oidc_reset_unavailable', $result->get_error_code());
         $this->assertTrue($reset_completed);
         $this->assertNotSame($initial_gen, $this->db->rows['oidc_reset_generation']);
         $this->assertArrayHasKey('new-session', WP_Session_Tokens::$sessions[42] ?? []);
@@ -814,12 +788,9 @@ class OIDCBackchannelLogoutTest extends OIDCTestCase
      * A reset claim starting between generation() and begin_write() also skips
      * cleanup and leaves no orphaned writer row behind.
      */
-    public function testResetClaimBeforeWriterInsertReturnsTrueWithoutCleanup(): void
+    public function testResetClaimBeforeWriterInsertDefersValidationWithoutCleanup(): void
     {
-        $this->client
-            ->shouldReceive('validate_logout_token')
-            ->once()
-            ->andReturn($this->logoutClaims());
+        $this->client->shouldNotReceive('validate_logout_token');
         $this->token_manager->shouldNotReceive('clear_tokens');
 
         $lookups = 0;
@@ -834,7 +805,7 @@ class OIDCBackchannelLogoutTest extends OIDCTestCase
 
         $result = $this->handler->handle_logout_token('valid.token.here');
 
-        $this->assertTrue($result);
+        $this->assertSame('oidc_reset_unavailable', $result->get_error_code());
         $this->assertSame([], WP_Session_Tokens::$destroyed_user_ids);
         $this->assertSame(0, $lookups);
         $this->assertSame([], $this->db->writerRows());
@@ -891,7 +862,7 @@ class OIDCBackchannelLogoutTest extends OIDCTestCase
             $result = $this->handler->handle_logout_token('valid.token.here');
         });
 
-        $this->assertTrue($result);
+        $this->assertSame('oidc_reset_unavailable', $result->get_error_code());
         $this->assertSame(0, $lookups);
         $this->assertSame([], WP_Session_Tokens::$destroyed_user_ids);
         $this->assertSame([], $this->db->writerRows());
@@ -902,7 +873,7 @@ class OIDCBackchannelLogoutTest extends OIDCTestCase
     {
         $state = $this->runWithRenewalFailureAt(2);
 
-        $this->assertTrue($state->result);
+        $this->assertSame('oidc_reset_unavailable', $state->result->get_error_code());
         $this->assertSame([], WP_Session_Tokens::$destroyed_user_ids);
         $this->assertSame(0, $state->cleared);
         $this->assertSame([], $state->deleted);
@@ -914,7 +885,7 @@ class OIDCBackchannelLogoutTest extends OIDCTestCase
     {
         $state = $this->runWithRenewalFailureAt(3);
 
-        $this->assertTrue($state->result);
+        $this->assertSame('oidc_reset_unavailable', $state->result->get_error_code());
         $this->assertSame([42], WP_Session_Tokens::$destroyed_user_ids);
         $this->assertSame(0, $state->cleared);
         $this->assertSame([], $state->deleted);
@@ -927,7 +898,7 @@ class OIDCBackchannelLogoutTest extends OIDCTestCase
         $hashes = [hash('sha256', 'sid-1'), hash('sha256', 'sid-2')];
         $state = $this->runWithRenewalFailureAt(4, $hashes);
 
-        $this->assertTrue($state->result);
+        $this->assertSame('oidc_reset_unavailable', $state->result->get_error_code());
         $this->assertSame([42], WP_Session_Tokens::$destroyed_user_ids);
         $this->assertSame(1, $state->cleared);
         $this->assertSame([], $state->deleted);
@@ -943,7 +914,7 @@ class OIDCBackchannelLogoutTest extends OIDCTestCase
         // 5 first unindex (succeeds), 6 second unindex (fails).
         $state = $this->runWithRenewalFailureAt(6, [$hash1, $hash2]);
 
-        $this->assertTrue($state->result);
+        $this->assertSame('oidc_reset_unavailable', $state->result->get_error_code());
         $this->assertSame(1, $state->cleared);
         $this->assertSame(
             ['oidc_sid_hash', OIDC_User_Index::sid_index_key($hash1)],
@@ -1012,7 +983,7 @@ class OIDCBackchannelLogoutTest extends OIDCTestCase
     {
         $this->db->fail_generation_reads = true;
         $this->client->shouldReceive('validate_logout_token')
-            ->with('retry.after.read.fail')
+            ->with('retry.after.read.fail', Mockery::type('string'))
             ->once()
             ->andReturn($this->logoutClaims());
         Functions\when('get_users')->justReturn([]);
@@ -1039,7 +1010,7 @@ class OIDCBackchannelLogoutTest extends OIDCTestCase
     {
         $this->db->fail_inserts = true;
         $this->client->shouldReceive('validate_logout_token')
-            ->with('retry.after.insert.fail')
+            ->with('retry.after.insert.fail', Mockery::type('string'))
             ->once()
             ->andReturn($this->logoutClaims());
         Functions\when('get_users')->justReturn([]);

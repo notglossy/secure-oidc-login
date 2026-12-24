@@ -2575,7 +2575,7 @@ class OIDCAdminTest extends OIDCTestCase
 
             public function get_col(string $sql): array
             {
-                return $this->ids;
+                return 'oidc_subject' === $this->meta_key ? $this->ids : [];
             }
 
             public function get_var(string $sql)
@@ -2678,7 +2678,7 @@ class OIDCAdminTest extends OIDCTestCase
 
             public function get_col(string $sql): array
             {
-                return ['1', '7'];
+                return 'oidc_subject' === $this->meta_key ? ['1', '7'] : [];
             }
 
             public function get_var(string $sql)
@@ -3068,6 +3068,7 @@ class OIDCAdminTest extends OIDCTestCase
      */
     private function stubIdentityLinkReset(): void
     {
+        Functions\when('wp_cache_delete_multiple')->justReturn([]);
         $GLOBALS['wpdb'] = new \wpdb();
         $GLOBALS['wpdb']->var = '5';
         $_POST['_wpnonce'] = 'nonce';

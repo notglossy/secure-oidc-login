@@ -391,18 +391,27 @@ class OIDCSessionLogoutTest extends OIDCTestCase
             }
             return true;
         });
-        Functions\when('delete_metadata_by_mid')->alias(function ($type, $mid) {
-            $this->deletedMids[] = $mid;
-            if ('user' !== $type || !isset($this->metaRows[$mid])) {
+        Functions\when('get_metadata_by_mid')->alias(function ($type, $mid) {
+            if (!isset($this->metaRows[$mid])) {
                 return false;
             }
             $row = $this->metaRows[$mid];
-            unset($this->metaRows[$mid]);
-            if (($this->meta[$row['user_id']][$row['key']] ?? null) === $row['value']) {
-                unset($this->meta[$row['user_id']][$row['key']]);
-            }
-            return true;
+            return (object) ['user_id' => $row['user_id'], 'meta_key' => $row['key'], 'meta_value' => $row['value']];
         });
+    }
+
+    private function removeProvisional(string $index, int $mid): int
+    {
+        if ('committed' === get_user_meta(42, $index, true)) {
+            return 0;
+        }
+        $this->deletedMids[] = $mid;
+        $row = $this->metaRows[$mid];
+        unset($this->metaRows[$mid]);
+        if (($this->meta[$row['user_id']][$row['key']] ?? null) === $row['value']) {
+            unset($this->meta[$row['user_id']][$row['key']]);
+        }
+        return 1;
     }
 
     private function metaRowValues(string $key): array
@@ -716,6 +725,7 @@ class OIDCSessionLogoutTest extends OIDCTestCase
         $this->assertSame([$priorSidHash], $this->metaRowValues('oidc_sid_hash'));
         $this->assertSame('1', get_user_meta(42, \OIDC_User_Index::sid_index_key($priorSidHash), true));
         $this->assertSame('', get_user_meta(42, \OIDC_User_Index::sid_index_key($newSidHash), true));
+        $this->assertSame('refresh_token_value', $this->manager->get_refresh_token(42));
 
         $this->assertCount(2, $this->deletedMids, 'Both new SID row and new index row deleted by mid');
         foreach ($this->deletedMids as $mid) {
@@ -779,19 +789,59 @@ class OIDCSessionLogoutTest extends OIDCTestCase
         $this->assertSame([], $this->actionListeners['set_auth_cookie'] ?? []);
     }
 
+    /**
+     * @covers OIDC_User_Index::commit_login
+     * @covers OIDC_User_Index::rollback_login_row
+     * @covers OIDC_Backchannel_Logout::store_session_id
+     */
+    public function testSuccessorAdoptsSameSubjectAndSidBeforeStalledLoginRollsBack(): void
+    {
+        $this->stubUserMetaRows();
+        $this->useWriterControlledWpdb();
+        $claims = ['sub' => 'alice', 'sid' => 'shared-session'];
+        $subject = update_user_meta(42, 'oidc_subject', 'alice');
+        $ids = [];
+        \OIDC_Backchannel_Logout::store_session_id(42, $claims, $ids);
+        $this->assertCount(2, $ids);
+        $refresh = Mockery::mock(OIDC_Token_Refresh::class);
+        $refresh->shouldReceive('acquire_session_lock')->once()->andReturn('new-owner');
+        $refresh->shouldReceive('release_session_lock')->once();
+        $this->setTokenRefresh($refresh);
+        Functions\when('wp_set_current_user')->justReturn(null);
+        Functions\when('wp_set_auth_cookie')->justReturn(null);
+        $this->assertSame('', $this->invokeEstablishLoginSession(['access_token' => 'replacement'], true, $claims));
+        $reauth = [];
+        \OIDC_Backchannel_Logout::store_session_id(42, $claims, $reauth);
+        $this->assertSame([], $reauth);
+        foreach ([$subject, ...$ids] as $mid) {
+            \OIDC_User_Index::rollback_login_row($mid);
+        }
+        \OIDC_User_Index::rollback_login_row(999999);
+        $this->assertSame('alice', get_user_meta(42, 'oidc_subject', true));
+        $hash = hash('sha256', 'shared-session');
+        $this->assertSame([$hash], $this->metaRowValues('oidc_sid_hash'));
+        $this->assertSame('committed', get_user_meta(42, \OIDC_User_Index::sid_index_key($hash), true));
+        $this->assertSame([], $this->deletedMids);
+    }
+
     private function useWriterControlledWpdb(): object
     {
         $db = new class extends \wpdb {
             public bool $drop_writer_updates = false;
+            public $remove;
 
             public function query($q)
             {
+                if (str_starts_with($q, 'DELETE provisional')) {
+                    return ($this->remove)(...$this->last_args);
+                }
                 if ($this->drop_writer_updates && str_starts_with((string) $q, 'UPDATE')) {
                     return 0;
                 }
                 return parent::query($q);
             }
         };
+        $db->remove = $this->removeProvisional(...);
         $GLOBALS['wpdb'] = $db;
         return $db;
     }
