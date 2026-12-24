@@ -1107,7 +1107,7 @@ class OIDCUserHandlerTest extends OIDCTestCase
         Functions\when('is_email')->justReturn(true);
         Functions\when('sanitize_user')->alias(fn($username) => $username);
         Functions\when('wp_insert_user')->justReturn(
-            new WP_Error('insert_failed', 'Database error')
+            new WP_Error('insert_failed', 'Database error for private@example.com', ['reason' => 'creation_disabled'])
         );
 
         $claims = $this->getSampleClaims();
@@ -1116,7 +1116,9 @@ class OIDCUserHandlerTest extends OIDCTestCase
         $result = $this->handler->get_or_create_user($claims);
 
         $this->assertInstanceOf(WP_Error::class, $result);
-        $this->assertSame('insert_failed', $result->get_error_code());
+        $this->assertSame('oidc_error', $result->get_error_code());
+        $this->assertSame(['reason' => 'user_insert_failed'], $result->get_error_data());
+        $this->assertStringNotContainsString('private@example.com', $result->get_error_message());
     }
 
     /**

@@ -3601,6 +3601,7 @@ class OIDCClientTest extends OIDCTestCase
 
         $this->assertInstanceOf(WP_Error::class, $result);
         $this->assertStringContainsString('configuration error', $result->get_error_message());
+        $this->assertSame('missing_configuration', $result->get_error_data()['reason']);
     }
 
     /**

@@ -396,6 +396,7 @@ class OIDCCallbackTest extends OIDCTestCase
         return [
             'token expired' => ['token_validation_failed', 'oidc_error', $sensitiveData('token_expired'), 'token_expired'],
             'invalid issuer' => ['token_validation_failed', 'oidc_error', $sensitiveData('invalid_issuer'), 'invalid_issuer'],
+            'issuer not configured' => ['token_validation_failed', 'oidc_error', $sensitiveData('missing_configuration'), 'missing_configuration'],
             'invalid audience' => ['token_validation_failed', 'oidc_error', $sensitiveData('invalid_audience'), 'invalid_audience'],
             'missing kid' => ['token_validation_failed', 'oidc_error', $sensitiveData('missing_kid'), 'missing_kid'],
             'token specific code' => ['token_validation_failed', 'missing_nonce', '', 'missing_nonce'],
@@ -405,6 +406,7 @@ class OIDCCallbackTest extends OIDCTestCase
             'token missing reason key' => ['token_validation_failed', 'oidc_error', [], 'unknown'],
             'token arbitrary WP_Error code' => ['token_validation_failed', 'invalid_grant', $sensitiveData('token_expired'), 'unknown'],
             'creation disabled' => ['user_provisioning_failed', 'oidc_error', $sensitiveData('creation_disabled'), 'creation_disabled'],
+            'user insertion failed' => ['user_provisioning_failed', 'oidc_error', $sensitiveData('user_insert_failed'), 'user_insert_failed'],
             'email unverified' => ['user_provisioning_failed', 'oidc_error', $sensitiveData('email_unverified'), 'email_unverified'],
             'account already linked' => ['user_provisioning_failed', 'oidc_account_already_linked', '', 'oidc_account_already_linked'],
             'invalid claim' => ['user_provisioning_failed', 'oidc_invalid_claim', '', 'oidc_invalid_claim'],

@@ -260,7 +260,11 @@ class OIDC_User_Handler {
 		$user_id = wp_insert_user( $user_data );
 
 		if ( is_wp_error( $user_id ) ) {
-			return $user_id;
+			return new WP_Error(
+				'oidc_error',
+				__( 'Failed to create user account. Please contact the site administrator.', 'secure-oidc-login' ),
+				array( 'reason' => 'user_insert_failed' )
+			);
 		}
 
 		// Store OIDC metadata for future authentication

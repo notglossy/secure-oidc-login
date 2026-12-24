@@ -1483,6 +1483,7 @@ class Secure_OIDC_Login {
 				'missing_kid',
 				'missing_subject',
 				'missing_timestamps',
+				'missing_configuration',
 				'missing_issuer',
 				'invalid_azp',
 				'invalid_jwt',
@@ -1493,7 +1494,7 @@ class Secure_OIDC_Login {
 				'token_not_yet_valid',
 				'decode_error',
 			),
-			'user'  => array( 'creation_disabled', 'email_unverified', 'missing_email', 'invalid_email', 'missing_subject' ),
+			'user'  => array( 'creation_disabled', 'user_insert_failed', 'email_unverified', 'missing_email', 'invalid_email', 'missing_subject' ),
 		);
 
 		$code = $error->get_error_code();

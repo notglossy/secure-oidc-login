@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Trusted proxy mode now reads one configured header and counts `X-Forwarded-For` addresses from the right. Invalid header names or proxy counts trigger a log warning when the plugin falls back to the direct connection address.
 - Automatic refresh now clears shared tokens and signs the account out of all WordPress sessions, including password sessions, when the IdP returns `invalid_grant`. With Enforce Token Rotation enabled, a refresh response missing a refresh token or returning the unchanged token is a policy failure handled the same way immediately, including on background shutdown refreshes, with no retry grace period. Temporary outages allow retries for up to one hour after access token expiry before sign-out.
 - Sign-in redirects now include `Cache-Control: no-store` and use fixed messages. Only failures after callback state and browser cookie verification produce `Sign-in error` entries, with fixed reason codes instead of sensitive details.
+- Sign-in diagnostics distinguish a missing issuer configuration from a WordPress account creation failure without logging the underlying error message.
 
 ### Fixed
 - Reset Identity Links now works with database drop-ins that omit `last_error`. If the plugin cannot verify the linked accounts or confirm cleanup, it stops before unlinking them. With those drop-ins, it reports success only after confirming that no links remain. (#107)

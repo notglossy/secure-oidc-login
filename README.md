@@ -604,9 +604,11 @@ Then check `/wp-content/debug.log` for OIDC-related messages.
 After the callback's `state` and browser cookie have been verified, a failed callback logs `Sign-in error [general_code] reason=reason_code`. The general code identifies the stage (such as `idp_error`, `token_validation_failed` or `user_provisioning_failed`); the reason narrows down the cause:
 
 - `creation_disabled`: no linked account matched and "Create Users" is disabled.
+- `user_insert_failed`: WordPress could not create the account.
 - `email_unverified`: Require Verified Email is enabled and the email is not verified.
 - `oidc_account_already_linked`: the resolved account is already linked to a different OIDC identity.
 - `oidc_invalid_claim`: a claim failed validation, such as a malformed mapped `email` value.
+- `missing_configuration`: the plugin has no issuer configured for ID token validation.
 - `token_expired`, `invalid_issuer`, `invalid_audience`, `missing_kid`: ID token expiry, issuer mismatch, audience mismatch, or a missing/empty JWT `kid` header.
 - `oidc_acr_missing` / `oidc_acr_mismatch` and `oidc_auth_time_missing` / `oidc_auth_time_exceeded`: the `acr` or `auth_time` requirements (such as Max Authentication Age) were not met.
 - Provider OAuth error codes returned by the identity provider, such as `login_required`, `invalid_scope` or `access_denied`, when allowlisted.
