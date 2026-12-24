@@ -1,0 +1,84 @@
+name: Bug or sign-in problem
+description: Something is broken, or sign-in fails and the troubleshooting guide did not help.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Issues are public.** If this could let someone bypass login, access another account or obtain tokens, [report it privately](https://github.com/notglossy/secure-oidc-login/security/advisories/new) instead.
+
+        Remove client secrets, tokens, authorization codes, cookies, email addresses and private hostnames from everything you paste, including screenshots and URLs.
+
+        For sign-in errors, check the [troubleshooting guide](https://github.com/notglossy/secure-oidc-login#troubleshooting) first.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Include the exact error message, and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: If it is intermittent or affects only some users, say so.
+      placeholder: |
+        1. Go to wp-login.php
+        2. Click the SSO button and sign in at the identity provider
+        3. ...
+    validations:
+      required: true
+  - type: input
+    id: plugin-version
+    attributes:
+      label: Plugin version
+      description: Shown on the Plugins page. If you installed from source, give the commit.
+      placeholder: "1.5.0"
+    validations:
+      required: true
+  - type: input
+    id: wordpress-version
+    attributes:
+      label: WordPress version
+      description: Shown under Tools > Site Health > Info. Say if this is a Multisite network.
+    validations:
+      required: true
+  - type: input
+    id: php-version
+    attributes:
+      label: PHP version
+      description: Shown under Tools > Site Health > Info.
+    validations:
+      required: true
+  - type: dropdown
+    id: provider
+    attributes:
+      label: Identity provider
+      options:
+        - Keycloak
+        - Microsoft Entra ID (Azure AD)
+        - Okta
+        - Auth0
+        - Google
+        - Other (name it under Relevant setup)
+        - Not related to a provider
+    validations:
+      required: true
+  - type: textarea
+    id: setup
+    attributes:
+      label: Relevant setup
+      description: |
+        Anything that differs from a default install, for example:
+        - Plugin settings you changed, and the names of any `SECURE_OIDC_*` environment variables you set
+        - A reverse proxy, load balancer or CDN
+        - A persistent object cache (such as Redis) or a custom database drop-in (such as HyperDB)
+        - Other login, security or caching plugins
+        - Whether this worked before, and what changed
+  - type: textarea
+    id: logs
+    attributes:
+      label: Debug log
+      description: |
+        Turn on [debug mode](https://github.com/notglossy/secure-oidc-login#debug-mode), reproduce the problem, and paste the OIDC-related lines from `wp-content/debug.log`. **Check for secrets and personal data first.**
+      render: text

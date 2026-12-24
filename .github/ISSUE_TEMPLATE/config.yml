@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/notglossy/secure-oidc-login/security/advisories/new
+    about: Report login bypasses, account takeover, token exposure and similar problems privately. Do not open a public issue.
+  - name: Troubleshooting guide
+    url: https://github.com/notglossy/secure-oidc-login#troubleshooting
+    about: Fixes for common sign-in errors, and what the reason codes in the debug log mean.
