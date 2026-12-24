@@ -90,6 +90,14 @@ class ResetGuardFakeWpdb
             if ($this->fail_update) {
                 return false;
             }
+            if (str_contains($sql, 'GREATEST')) {
+                [$expiry, $key, $now] = $args;
+                if (($this->rows[$key] ?? 0) <= $now) {
+                    return 0;
+                }
+                $this->rows[$key] = (string) max($expiry, (int) $this->rows[$key] + 1);
+                return 1;
+            }
             $new  = $args[0];
             $name = $args[1];
             if (!isset($this->rows[$name])) {
@@ -173,6 +181,52 @@ class OIDCResetGuardTest extends OIDCTestCase
     {
         $GLOBALS['wpdb'] = $this->original_wpdb;
         parent::tearDown();
+    }
+
+    public function testOnlyLiveWritersCanRenew(): void
+    {
+        $owner = OIDC_Reset_Guard::begin_write();
+        $key = 'oidc_reset_writer_' . $owner;
+        $this->assertTrue(OIDC_Reset_Guard::renew_write($owner));
+        $this->assertNull(OIDC_Reset_Guard::begin_reset());
+        $this->db->rows[$key] = (string) time();
+        $this->assertFalse(OIDC_Reset_Guard::renew_write($owner));
+        $reset = OIDC_Reset_Guard::begin_reset();
+        $this->assertIsString($reset);
+        OIDC_Reset_Guard::end_reset($reset);
+        $this->assertFalse(OIDC_Reset_Guard::renew_write($owner));
+        $this->assertArrayNotHasKey($key, $this->db->rows);
+        $GLOBALS['wpdb'] = null;
+        $this->assertFalse(OIDC_Reset_Guard::renew_write($owner));
+    }
+
+    public function testDirectAccessStopsBeforeReturningToCaller(): void
+    {
+        // ABSPATH is already defined in the test runner. Execute the actual
+        // entry point in a clean process and forward its PCOV data on shutdown.
+        $script = <<<'PHP'
+        $collect = function_exists('pcov\start') && ini_get('pcov.enabled');
+        if ($collect) {
+            pcov\start();
+        }
+        register_shutdown_function(static function () use ($collect) {
+            echo json_encode($collect ? pcov\collect() : [], JSON_THROW_ON_ERROR);
+        });
+        require $argv[1];
+        exit(1);
+        PHP;
+        $file = dirname(__DIR__, 3) . '/includes/class-oidc-reset-guard.php';
+        $process = proc_open([PHP_BINARY, '-r', $script, $file], [1 => ['pipe', 'w']], $pipes);
+        $output = stream_get_contents($pipes[1]);
+        fclose($pipes[1]);
+        $this->assertSame(0, proc_close($process), 'Direct access must exit inside the guard');
+        $data = json_decode($output, true, 512, JSON_THROW_ON_ERROR);
+        $coverage = \PHPUnit\Runner\CodeCoverage::instance();
+        if ($data && $coverage->isActive()) {
+            $coverage->codeCoverage()->append(
+                \SebastianBergmann\CodeCoverage\Data\RawCodeCoverageData::fromXdebugWithoutPathCoverage($data)
+            );
+        }
     }
 
     public function test_generation_defaults_to_zero_and_handles_idle_busy_and_error(): void

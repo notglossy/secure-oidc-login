@@ -254,6 +254,32 @@ class OIDCCallbackTest extends OIDCTestCase
         $this->assertSame([], $this->guardDb->liveWriters);
     }
 
+    public function testExpiredWriterAfterRememberFilterCannotCommitLogin(): void
+    {
+        $this->startFlow(1);
+        $this->prepareUserinfoStage();
+        $handler = $this->createMock(OIDC_User_Handler::class);
+        $handler->expects($this->once())->method('get_or_create_user')->willReturn(new WP_User(42, 'alice'));
+        $this->setPluginProperty('user_handler', $handler);
+        $manager = $this->createMock(OIDC_Token_Manager::class);
+        $manager->expects($this->never())->method('store_tokens');
+        $this->setPluginProperty('token_manager', $manager);
+        $refresh = $this->createMock(OIDC_Token_Refresh::class);
+        $refresh->expects($this->never())->method('acquire_session_lock');
+        $this->setPluginProperty('token_refresh', $refresh);
+        Functions\expect('wp_set_auth_cookie')->never();
+        \Brain\Monkey\Filters\expectApplied('secure_oidc_login_remember_user')->once()
+            ->andReturnUsing(function ($remember) {
+                $this->assertCount(1, $this->guardDb->liveWriters);
+                $this->guardDb->liveWriters = [];
+                $this->guardDb->generation = 'new-generation';
+                return $remember;
+            });
+
+        $this->assertRedirectError('session_expired');
+        $this->assertSame([], $this->guardDb->liveWriters);
+    }
+
     public function testSuccessfulLoginHoldsWriterThroughCookieAndReleasesBeforeRedirect(): void
     {
         $this->startFlow(1);
@@ -414,6 +440,9 @@ class CallbackResetGuardWpdb
 
     public function query(string $query): int|false
     {
+        if (str_starts_with($query, 'UPDATE')) {
+            return isset($this->liveWriters[$this->args[1]]) ? 1 : 0;
+        }
         if (str_starts_with($query, 'INSERT IGNORE')) {
             if ($this->failWriterInsert) {
                 return 0;

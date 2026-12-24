@@ -364,7 +364,8 @@ class OIDC_Token_Refresh {
 		// token after another has rotated it, which rotation-enforcing IdPs treat as
 		// token reuse and may revoke the whole token family, logging the user out.
 		$acquired_at = $this->acquire_refresh_lock( $user_id );
-		if ( null === $acquired_at ) {
+		$overdue     = null === $acquired_at;
+		if ( $overdue ) {
 			// Only an apparently overdue token may need deadline enforcement.
 			$expires_at = $this->token_manager->get_expiration_time( $user_id );
 			if (
@@ -397,19 +398,7 @@ class OIDC_Token_Refresh {
 				return true;
 			}
 
-			// Reload metadata after claiming: a concurrent refresh may have
-			// extended the token. enforce_session_limit() re-checks expiry and
-			// returns non-WP_Error when fresh, in which case release our claim.
-			wp_cache_delete( $user_id, 'user_meta' );
-			$enforced = $this->enforce_session_limit( $user_id, true );
-			if ( ! is_wp_error( $enforced ) ) {
-				$this->release_refresh_lock( $user_id, $claim_value );
-			} elseif ( 'oidc_sessions_revoked' === $enforced->get_error_code() ) {
-				// Revocation completed: leave a replaceable tombstone, never
-				// a live ':enforcing' row that blocks login for the TTL.
-				$this->transition_refresh_lock( $user_id, $claim_value, time() . ':revoked' );
-			}
-			return $enforced;
+			$acquired_at = $claim_value;
 		}
 
 		// Register as an in-flight writer before reading or mutating token state so
@@ -422,14 +411,31 @@ class OIDC_Token_Refresh {
 
 		try {
 			wp_cache_delete( $user_id, 'user_meta' );
+			if ( $overdue ) {
+				// Recheck the deadline under both the user claim and reset guard.
+				$enforced = $this->enforce_session_limit( $user_id, true, $writer );
+				if ( ! is_wp_error( $enforced ) ) {
+					$this->release_refresh_lock( $user_id, $acquired_at );
+				} else {
+					$this->transition_refresh_lock( $user_id, $acquired_at, time() . ':revoked' );
+				}
+				return $enforced;
+			}
+
 			if ( $automatic && ! $this->still_needs_refresh( $user_id ) ) {
 				$this->release_refresh_lock( $user_id, $acquired_at );
 				return true;
 			}
 
 			$phase_owner = $acquired_at;
-			$result      = $this->refresh_locked( $user_id, $acquired_at, $phase_owner );
+			$result      = $this->refresh_locked( $user_id, $acquired_at, $phase_owner, $writer );
 			if ( is_wp_error( $result ) ) {
+				if ( 'oidc_refresh_superseded' === $result->get_error_code() ) {
+					// Lost ownership is not an IdP failure. Release only our exact claim.
+					$this->release_refresh_lock( $user_id, $phase_owner );
+					return $result;
+				}
+
 				// CAS into exclusive commit/enforce phase from our exact current owner
 				// before revoking, renewing the lease timestamp after in-flight HTTP.
 				// If a session claim replaced us (late invalid_grant or pre-HTTP/
@@ -442,7 +448,7 @@ class OIDC_Token_Refresh {
 					return $result;
 				}
 
-				$enforced = $this->enforce_session_limit( $user_id, $result );
+				$enforced = $this->enforce_session_limit( $user_id, $result, $writer );
 				if ( is_wp_error( $enforced ) && 'oidc_sessions_revoked' === $enforced->get_error_code() ) {
 					// Distinct replaceable tombstone: a new login/logout can claim it.
 					$this->transition_refresh_lock( $user_id, $enforcing_value, time() . ':revoked' );
@@ -467,9 +473,10 @@ class OIDC_Token_Refresh {
 	 *
 	 * @param int           $user_id The WordPress user ID.
 	 * @param true|WP_Error $result  Failure, or true for a throttled attempt.
+	 * @param string        $writer  Identity reset writer handle.
 	 * @return true|WP_Error Original result unless all sessions were revoked.
 	 */
-	private function enforce_session_limit( int $user_id, bool|WP_Error $result ): bool|WP_Error {
+	private function enforce_session_limit( int $user_id, bool|WP_Error $result, string $writer ): bool|WP_Error {
 		if ( ! is_wp_error( $result ) || ! in_array( $result->get_error_code(), array( 'invalid_grant', 'oidc_rotation_required' ), true ) ) {
 			$expires_at = $this->token_manager->get_expiration_time( $user_id );
 			// Without a known expiry we cannot establish a bounded grace period.
@@ -481,6 +488,9 @@ class OIDC_Token_Refresh {
 		// Tokens are shared. End every session before removing the credentials
 		// that cause subsequent requests to check the user's access.
 		do_action( 'secure_oidc_before_session_revocation', $user_id );
+		if ( ! OIDC_Reset_Guard::renew_write( $writer ) ) {
+			return $result;
+		}
 		WP_Session_Tokens::get_instance( $user_id )->destroy_all();
 		$this->token_manager->clear_tokens( $user_id );
 
@@ -496,9 +506,10 @@ class OIDC_Token_Refresh {
 	 * @param int    $user_id      The WordPress user ID.
 	 * @param string $reading_owner Exclusive ':reading' owner token.
 	 * @param string $phase_owner   In/out current exact lock value for CAS fencing.
+	 * @param string $writer        Identity reset writer handle.
 	 * @return true|WP_Error True on success, WP_Error on failure.
 	 */
-	private function refresh_locked( int $user_id, string $reading_owner, string &$phase_owner ): bool|WP_Error {
+	private function refresh_locked( int $user_id, string $reading_owner, string &$phase_owner, string $writer ): bool|WP_Error {
 
 		// Snapshot the credential while exclusive (':reading', not replaceable by
 		// a session claim) so a superseded worker never sends a newer token.
@@ -563,6 +574,10 @@ class OIDC_Token_Refresh {
 			);
 		}
 		$phase_owner = $enforcing_value;
+
+		if ( ! OIDC_Reset_Guard::renew_write( $writer ) ) {
+			return new WP_Error( 'oidc_refresh_superseded', __( 'Token refresh superseded by another session.', 'secure-oidc-login' ) );
+		}
 
 		// Store the new tokens
 		$store_result = $this->token_manager->store_tokens( $user_id, $tokens );

@@ -112,6 +112,14 @@ class OIDCTokenRefreshTest extends OIDCTestCase
                     unset($this->writers[$key]);
                     return 1;
                 }
+                if (str_starts_with($sql, 'UPDATE') && str_starts_with((string) ($this->args[1] ?? ''), 'oidc_reset_writer_')) {
+                    [$expiry, $key, $now] = $this->args;
+                    if (($this->writers[$key] ?? 0) <= $now) {
+                        return 0;
+                    }
+                    $this->writers[$key] = $expiry;
+                    return 1;
+                }
                 if (str_starts_with($sql, 'INSERT IGNORE INTO site_options')) {
                     [$key, $value] = $this->args;
                     if (isset($this->locks[$key])) {
@@ -2287,6 +2295,53 @@ class OIDCTokenRefreshTest extends OIDCTestCase
             'shutdown missing refresh token' => [true, false],
             'shutdown unchanged refresh token' => [true, true],
         ];
+    }
+
+    public function testResetBlocksOverdueRevocationAndReleasesClaim(): void
+    {
+        $db = $GLOBALS['wpdb'];
+        $db->resetBusy = true;
+        $db->locks['oidc_refresh_lock_123'] = time() . ':failed';
+        WP_Session_Tokens::$sessions[123] = [['login' => 10]];
+        $this->token_manager->shouldReceive('get_expiration_time')->once()->andReturn(time() - 7200);
+        $this->token_manager->shouldNotReceive('clear_tokens');
+        $this->assertTrue($this->refresh->refresh(123));
+        $this->assertSame([], $db->locks);
+        $this->assertSame([], $db->writers);
+        $this->assertSame([], WP_Session_Tokens::$destroyed_user_ids);
+    }
+
+    public function testOverdueWorkerLosingWriterCannotRevokeNewLogin(): void
+    {
+        $db = $GLOBALS['wpdb'];
+        $db->locks['oidc_refresh_lock_123'] = time() . ':failed';
+        $this->token_manager->shouldReceive('get_expiration_time')->twice()->andReturnUsing(function () use ($db) {
+            if ($db->writers) {
+                $db->writers = [];
+                WP_Session_Tokens::$sessions[123] = [['login' => 99]];
+            }
+            return time() - 7200;
+        });
+        $this->token_manager->shouldNotReceive('clear_tokens');
+        $this->assertTrue($this->refresh->refresh(123));
+        $this->assertSame([['login' => 99]], WP_Session_Tokens::get_instance(123)->get_all());
+        $this->assertSame([], $db->locks);
+    }
+
+    public function testExpiredWriterCannotStoreLateRefresh(): void
+    {
+        $this->token_manager->shouldReceive('get_refresh_token')->once()->andReturn('old');
+        $this->token_manager->shouldReceive('was_refresh_token_rotated')->once()->with(123, 'rotated')->andReturn(true);
+        $this->client->shouldReceive('refresh_token')->once()->andReturnUsing(function () {
+            $GLOBALS['wpdb']->writers = [];
+            return ['access_token' => 'late', 'refresh_token' => 'rotated'];
+        });
+        $this->token_manager->shouldNotReceive('store_tokens');
+        $this->token_manager->shouldNotReceive('clear_tokens');
+        $this->token_manager->shouldNotReceive('get_expiration_time');
+        $this->assertSame('oidc_refresh_superseded', $this->refresh->refresh(123)->get_error_code());
+        $this->assertSame([], $GLOBALS['wpdb']->locks);
+        $this->assertSame([], WP_Session_Tokens::$destroyed_user_ids);
     }
 
     public function testRetryLockDoesNotExtendExpiredGrace(): void

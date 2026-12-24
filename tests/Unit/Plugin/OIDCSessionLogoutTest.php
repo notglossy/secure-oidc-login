@@ -318,7 +318,12 @@ class OIDCSessionLogoutTest extends OIDCTestCase
     {
         $user = new \WP_User(42, 'alice', 'alice@example.com');
         $method = (new ReflectionClass(Secure_OIDC_Login::class))->getMethod('establish_login_session');
-        return $method->invoke($this->plugin, $user, $tokensToStore, [], $remember);
+        $writer = \OIDC_Reset_Guard::begin_write();
+        try {
+            return $method->invoke($this->plugin, $user, $tokensToStore, [], $remember, $writer);
+        } finally {
+            \OIDC_Reset_Guard::end_write($writer);
+        }
     }
 
     private function setTokenRefresh(object $refresh): void

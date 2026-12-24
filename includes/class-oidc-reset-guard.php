@@ -116,6 +116,32 @@ class OIDC_Reset_Guard {
 	}
 
 	/**
+	 * Extend only a live writer. Never recreate an expired or swept slot:
+	 * a reset may have completed while a hook or provider call was running.
+	 *
+	 * @phpstan-impure
+	 * @param string $owner Unique handle returned by begin_write().
+	 * @return bool Whether the caller still owns a live slot.
+	 */
+	public static function renew_write( string $owner ): bool {
+		global $wpdb;
+		if ( ! self::has_database() ) {
+			return false;
+		}
+
+		// Advance even within the same second so affected rows proves ownership.
+		$now = time();
+		return 1 === $wpdb->query(
+			$wpdb->prepare(
+				"UPDATE {$wpdb->options} SET option_value = GREATEST(CAST(option_value AS UNSIGNED) + 1, %d) WHERE option_name = %s AND CAST(option_value AS UNSIGNED) > %d",
+				$now + self::WRITER_TTL,
+				self::WRITER_PREFIX . $owner,
+				$now
+			)
+		);
+	}
+
+	/**
 	 * Remove only the calling writer's row.
 	 *
 	 * @param string $owner Handle returned by begin_write().

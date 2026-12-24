@@ -1026,8 +1026,10 @@ class Secure_OIDC_Login {
 
 				// Hold the per-user session claim across all credential writes and auth
 				// cookie creation. It is released before handle_error() or wp_login.
-				$login_error = $this->establish_login_session( $user, $tokens_to_store, $id_token_claims, $remember );
-				if ( '' !== $login_error && 'token_storage_failed' !== $login_error ) {
+				$login_error = OIDC_Reset_Guard::renew_write( $writer )
+					? $this->establish_login_session( $user, $tokens_to_store, $id_token_claims, $remember, $writer )
+					: 'session_expired';
+				if ( 'rate_limited' === $login_error ) {
 					$log_context = 'Session claim contended during sign-in.';
 				}
 			}
@@ -1082,9 +1084,10 @@ class Secure_OIDC_Login {
 	 * @param array<string, mixed> $tokens_to_store Tokens prepared for storage.
 	 * @param array<string, mixed> $id_token_claims Validated ID token claims.
 	 * @param bool                 $remember        Whether to set a persistent cookie.
+	 * @param string               $writer          Live identity reset writer handle.
 	 * @return string Empty string on success, or an existing login error code.
 	 */
-	private function establish_login_session( WP_User $user, array $tokens_to_store, array $id_token_claims, bool $remember ): string {
+	private function establish_login_session( WP_User $user, array $tokens_to_store, array $id_token_claims, bool $remember, string $writer ): string {
 		$user_id = (int) $user->ID;
 		$owner   = $this->token_refresh->acquire_session_lock( $user_id );
 		if ( null === $owner ) {
@@ -1092,6 +1095,9 @@ class Secure_OIDC_Login {
 		}
 
 		try {
+			if ( ! OIDC_Reset_Guard::renew_write( $writer ) ) {
+				return 'session_expired';
+			}
 			$store_result = $this->token_manager->store_tokens( $user_id, $tokens_to_store );
 			if ( is_wp_error( $store_result ) ) {
 				// SECURITY: Fail authentication if encryption fails - never store plaintext tokens
@@ -1107,11 +1113,19 @@ class Secure_OIDC_Login {
 				delete_user_meta( $user_id, OIDC_Token_Manager::META_REFRESH_TOKEN_HASH );
 			}
 
+			if ( ! OIDC_Reset_Guard::renew_write( $writer ) ) {
+				return 'session_expired';
+			}
+
 			// Record the IdP session ID (sid claim) so a back-channel logout token
 			// carrying only sid can be mapped back to this user.
 			OIDC_Backchannel_Logout::store_session_id( $user_id, $id_token_claims );
 
 			wp_set_current_user( $user_id );
+			// set_current_user runs third-party hooks before cookie issuance.
+			if ( ! OIDC_Reset_Guard::renew_write( $writer ) ) {
+				return 'session_expired';
+			}
 			wp_set_auth_cookie( $user_id, $remember );
 			return '';
 		} finally {
